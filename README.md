@@ -1,15 +1,65 @@
-# Sing-Box + Caddy v5.2 部署套件
+# Sing-Box + Caddy v5.3 部署套件
 
-面向个人 VPS 的交互部署脚本：默认启用 **Caddy 网站 + VLESS Reality + Hysteria 2**，H2 和 gRPC 按需启用。通过 Cloudflare Worker `sci.zdxq.xyz` 分发安装、卸载脚本。
+面向个人 VPS 的交互部署脚本。默认选择 **Reality + Hysteria 2**，也可选择仅 Reality 或仅 HY2。包含 Reality 时会询问是否启用系统 BBR，默认关闭。网站提供 API 风格首页及 JSON 健康接口，H2 和 gRPC 放在高级选项。通过 Cloudflare Worker `sci.zdxq.xyz` 分发安装、卸载脚本。
 
-**v5.2 是本项目的脚本版本，不是 Sing-Box 的版本，也不是上游官方 LTS。** 默认固定 Sing-Box `1.14.3`，不自动跟随最新版。服务器上存在正常 HTTPS 网站，不代表其他端口的代理流量不会被识别或限制。
+脚本当前版本为 **v5.3**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
+
+## 下载版本选择
+
+默认下载跟随 `main` 分支的最新版。使用 URL 的 `version` 参数可选择固定 Git 标签，安装与卸载入口均支持。
+
+| 选择 | 安装脚本 | 卸载脚本 |
+| --- | --- | --- |
+| 最新版 | `https://sci.zdxq.xyz/` | `https://sci.zdxq.xyz/uninstall` |
+| 固定 v5.2 | `https://sci.zdxq.xyz/?version=v5.2` | `https://sci.zdxq.xyz/uninstall?version=v5.2` |
+| 固定 v5.3 | `https://sci.zdxq.xyz/?version=v5.3` | `https://sci.zdxq.xyz/uninstall?version=v5.3` |
+
+`version=5.2` 与 `version=v5.2` 等效，`version=latest` 选择最新版。不存在的版本返回 404，非法版本格式或重复版本参数返回 400。响应头 `X-Script-Ref` 显示选择的分支或标签。
+
+`v5.2` 标签保存本次发布前的原始仓库快照，其中安装脚本标记为 5.2.1，独立卸载脚本标记为 5.2。既有版本标签保持固定，后续修改通过新的版本号发布。
+
+下载时的 URL `version` 参数选择本项目脚本版本。执行 `install.sh --version 1.14.3` 则选择 Sing-Box 核心版本。
+
+若分发域名触发 Cloudflare 人机验证，可从公开 GitHub 仓库直接下载。
+
+```bash
+# 最新版
+curl --proto '=https' --tlsv1.2 -fSL --retry 2 https://raw.githubusercontent.com/goodpcb/sci/main/install.sh -o install.sh
+# 固定旧版
+curl --proto '=https' --tlsv1.2 -fSL --retry 2 https://raw.githubusercontent.com/goodpcb/sci/v5.2/install.sh -o install-v5.2.sh
+```
+
+已有 VPS 更新到所下载版本时，执行 `bash -n install.sh && sudo bash install.sh install`，按提示保留原域名和端口。下载新版后运行安装命令会更新服务器上的管理程序及配置，已运行的部署按用户执行时机更新。
+
+## v5.3 部署选项
+
+首次安装的交互流程如下。
+
+```text
+部署方式
+  1) Reality + HY2（默认）
+  2) 仅 Reality
+  3) 仅 HY2
+
+选择包含 Reality → 是否启用系统 BBR（默认 n）→ Reality 地址、端口与握手目标
+选择包含 HY2     → HY2 UDP 端口
+高级协议        → 按需展开 H2/gRPC，默认 n
+```
+
+菜单选择后会询问网站/HY2 域名。三种方式均部署 Caddy HTTPS 网站，因此均需该域名及 TCP 80/443。仅 HY2 模式跳过 Reality 与 BBR 提问。关闭的协议会从监听配置、节点链接、端口提示和健康检查中移除。再次配置时默认保留原协议组合、已有凭证和本脚本 BBR 选择。
+
+BBR 使用系统内核已有支持，必要时尝试加载系统自带 `tcp_bbr` 模块。内核缺少 BBR 时会显示原因并跳过优化。启用后影响本机新建 TCP 连接，效果取决于线路。HY2 的客户端到服务器 QUIC 链路使用程序自身的拥塞控制。
+
+BBR 原始算法保存在状态文件，持久化配置位于 `/etc/sysctl.d/90-sb-v52-bbr.conf`。关闭本脚本 BBR、切换为仅 HY2、卸载或回滚时恢复记录的设置。已有系统 BBR 会被记录为原值，退出本脚本管理后仍保持原有 BBR。人工修改的运行时算法会保留，人工修改的同名配置文件会触发检查提示。其他系统调优工具可能覆盖持久化配置，重启后可用 `sb-v52 health` 检查当前值。
+
+默认网页展示 API 接口说明、请求示例和响应示例。`GET /healthz` 返回 HTTP 200、`Content-Type: application/json` 及 `{"status":"ok","service":"api-gateway"}`，用于检查 HTTP 入口是否响应。实际代理协议通过客户端分别验收。重新配置会升级旧的默认个人网站首页，人工修改过的首页会保留。`/healthz` 为保留路径。
 
 ## v5.2 的主要变化
 
 | 项目 | 当前行为 |
 | --- | --- |
 | 交互输入 | 分别打开终端读、写流，修复 `File or stream is not seekable` 错误 |
-| 协议选择 | Reality 默认启用，HY2 默认启用但可关闭；H2/gRPC 首次安装和旧版迁移默认关闭 |
+| 协议选择 | 可选 Reality + HY2、仅 Reality、仅 HY2；H2/gRPC 置于高级选项 |
 | 凭证保留 | 可识别的 v5.1 配置迁移或重复配置时，保留已有 UUID、密码、Reality 密钥和 short ID |
 | 下载检查 | 仅从官方 GitHub 下载 Sing-Box，执行前校验 SHA256；不使用第三方下载镜像 |
 | 证书处理 | 等待受信任正式证书约 180 秒；失败则回滚，不生成跳过 TLS 验证的链接 |
@@ -17,7 +67,7 @@
 | 服务权限 | Sing-Box 使用独立非 root 账户，配置与私钥限制读取权限 |
 | 部署与升级 | 配置预检、备份、启动检查；失败时恢复程序、配置和原服务状态 |
 | 卸载 | 先备份，再删除可识别的本部署；保留系统包、账户、证书存储和备份 |
-| 系统设置 | 不修改 SSH、防火墙、BBR；不自动安装安全补丁 |
+| 系统设置 | Reality 可选系统 BBR 并记录原值，默认关闭 |
 
 独立 UUID 可以分别管理不同协议的凭证；服务器本身被入侵时，不能靠 UUID 分离保护所有节点。
 
@@ -37,7 +87,7 @@
 | 服务 / 协议 | 公网端口 | 后端监听 | 默认状态 |
 | --- | --- | --- | --- |
 | Caddy HTTP / HTTPS 网站 | TCP 80 / 443 | Caddy 直接监听 | 开启 |
-| VLESS Reality | TCP 8443 | Sing-Box 直接监听 | 开启 |
+| VLESS Reality | TCP 8443 | Sing-Box 直接监听 | 默认开启，可单独选择或关闭 |
 | Hysteria 2 | UDP 8444 | Sing-Box 直接监听 | 开启，可关闭 |
 | VLESS H2 | TCP 443 | 127.0.0.1:10001，经 Caddy 反代 | 可选，默认关闭 |
 | VLESS gRPC | TCP 443 | 127.0.0.1:10002，经 Caddy 反代 | 可选，默认关闭 |
@@ -117,6 +167,7 @@ curl --proto '=https' --tlsv1.2 -fSL --retry 2 --connect-timeout 15 --max-time 1
 | 恢复指定备份 | `sudo sb-v52 rollback --backup /var/backups/sb-v52/实际备份目录` |
 | 查看近期日志 | `sudo journalctl -u sing-box -u caddy -u sb-v52-cert-sync.service -n 80` |
 | 查看定时任务 | `systemctl list-timers sb-v52-cert-sync.timer` |
+| 网站 JSON 健康接口 | `curl --fail https://你的域名/healthz` |
 
 `--version` 仅接受稳定 `1.14.x`。非默认版本必须在官方 Release 资产中提供有效 SHA256 digest，否则拒绝安装。跨版本升级需重新审核配置，不自动执行。
 
@@ -132,6 +183,7 @@ curl --proto '=https' --tlsv1.2 -fSL --retry 2 --connect-timeout 15 --max-time 1
 | Caddy 配置 | `/etc/caddy/Caddyfile` |
 | 本部署网页 | `/var/www/sb-v52/` |
 | 部署备份 | `/var/backups/sb-v52/` |
+| 可选 BBR 配置 | `/etc/sysctl.d/90-sb-v52-bbr.conf` |
 
 节点链接、管理状态和备份含敏感凭证，切勿上传到公开仓库。备份不会自动清理；请自行维护磁盘空间。手工修改配置后，升级和卸载的所有权检查可能拒绝操作，需人工核对。
 
@@ -145,9 +197,13 @@ sudo bash install.sh rollback --backup /var/backups/sb-v52/实际备份目录
 
 ## 验证与限制
 
-已完成 Bash 语法检查、内嵌 Python 编译检查，并使用真实 Sing-Box `1.14.3` 检查八种协议开关组合。十三项功能测试覆盖凭证迁移、输入检查、错误下载哈希拒绝、备份恢复、证书同步/升级失败回滚、卸载保护和卸载失败回滚。Caddy `2.11.7` 已通过包含 H2/gRPC 的配置检查；Worker 路由、方法限制与上游错误处理已通过模拟测试。
+v5.3 的回归检查使用 `python3 -m unittest discover -s tests -v`。检查覆盖部署菜单、15 种非空协议组合的配置及链接、旧状态兼容、安装与重配置入口、BBR 开关与原值恢复、失败回滚、独立卸载、人工配置保护和 API 首页升级。系统服务、下载、证书及内核参数采用隔离模拟。安装和卸载脚本的内嵌管理代码有一致性检查。
 
-**尚未完成四个目标系统的实际 VPS 安装测试，也未完成代理端到端连接测试。** 当前验证环境禁止创建 Sing-Box 运行需要的 netlink socket。安装后的 `health` 检查仅覆盖本机服务、配置、进程监听、HTTPS 和证书；请使用客户端分别测试实际启用的协议。
+v5.3 已通过 27 项回归检查，并在 Windows 环境使用真实 Sing-Box `1.14.3` 和 Caddy `2.11.7` 完成全部 15 种非空协议组合的配置检查。本机运行 Caddy 验证了 `/healthz` 的状态码、JSON 类型与响应内容，Chrome 的 1440px 和 390px 视口检查通过。
+
+Worker 下载入口通过 `node --test tests/test_worker.mjs` 验证，7 项检查覆盖最新版、固定版本、卸载 HEAD 请求、非法版本、未知路径、上游 404 和请求失败。
+
+**四个目标 Linux 系统的实际 VPS 安装、BBR 内核生效与重启持久化、代理端到端连接仍待验证。** 安装后的 `health` 检查覆盖本机服务、配置、进程监听、HTTPS 和证书，仍需使用客户端分别测试实际启用的协议。
 
 ## 仓库与 Worker 部署
 

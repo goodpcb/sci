@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# v5.2: Caddy + Reality + Hysteria2; H2/gRPC optional; uninstall supported.
+# v5.3: selectable deployment and guarded uninstall with BBR restoration.
 # Requires Debian 12/13 or Ubuntu 22.04/24.04, systemd, amd64/arm64.
 # bash install.sh --help
 set -Eeuo pipefail
@@ -7,8 +7,9 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     cat <<'HELP'
 用法：sudo bash uninstall.sh [--yes]
 默认需输入 UNINSTALL 确认，--yes 跳过确认。
-仅卸载可识别的 v5.2 部署，未知配置会拒绝删除。
+仅卸载可识别的 v5.2/v5.3 部署，未知配置会拒绝删除。
 卸载前备份；保留备份、系统包、账户及 Caddy 证书存储。
+恢复由本脚本管理的 BBR 原值；人工修改的设置会保留或提示检查。
 Caddy 配置完全等于本脚本生成内容时停用本部署网站；已修改则保留。
 恢复：sudo bash install.sh rollback --backup /var/backups/sb-v52/实际备份目录
 HELP
@@ -47,7 +48,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = '5.2'
+VERSION = '5.3'
 DEFAULT_SB = '1.14.3'
 PINNED = {
     'amd64': 'e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee',
@@ -63,18 +64,91 @@ SERVICE = Path('/etc/systemd/system/sing-box.service')
 SYNC_UNIT = Path('/etc/systemd/system/sb-v52-cert-sync.service')
 TIMER = Path('/etc/systemd/system/sb-v52-cert-sync.timer')
 WEB = Path('/var/www/sb-v52')
+BBR_FILE = Path('/etc/sysctl.d/90-sb-v52-bbr.conf')
+BBR_CONFIG = '# Managed by sb-v52\nnet.ipv4.tcp_congestion_control = bbr\n'
+TCP_ALGORITHM = Path('/proc/sys/net/ipv4/tcp_congestion_control')
+TCP_AVAILABLE = Path('/proc/sys/net/ipv4/tcp_available_congestion_control')
+LEGACY_PAGE = ('<!doctype html><html lang="en"><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>Personal site</title><body><main><h1>Welcome</h1>'
+    '<p>This is a personal website.</p></main></body></html>\n')
+API_PAGE = '''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>API Gateway · Service reference</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10151b; color: #e6edf3; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 940px; margin: auto; padding: 44px 24px 64px; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-bottom: 24px; border-bottom: 1px solid #2a3440; }
+.brand { font-weight: 700; letter-spacing: -.03em; font-size: 21px; }
+.brand span { color: #72dfbc; }
+.badge { border: 1px solid #34424e; border-radius: 20px; padding: 6px 12px; font-size: 12px; color: #bccbd8; }
+.eyebrow { font-size: 12px; letter-spacing: .14em; color: #72dfbc; margin-top: 48px; }
+h1 { font-size: clamp(32px, 6vw, 48px); margin: 12px 0; letter-spacing: -.04em; }
+.intro, .note { color: #aabac8; line-height: 1.7; max-width: 640px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin: 32px 0; }
+section { border: 1px solid #2a3440; border-radius: 12px; padding: 24px; background: #151c24; min-width: 0; }
+h2 { margin: 0 0 18px; font-size: 17px; }
+h3 { margin: 24px 0 12px; font-size: 13px; color: #aabac8; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; }
+pre { overflow-x: auto; line-height: 1.8; background: #0d1218; padding: 16px; border-radius: 8px; margin: 0; color: #d1e3ef; }
+.method { color: #72dfbc; font-size: 12px; margin-right: 10px; font-weight: 700; }
+a { color: #99c6ff; text-underline-offset: 4px; }
+.note { font-size: 13px; }
+footer { margin-top: 32px; font-size: 12px; color: #7f94a6; }
+@media (max-width: 640px) { main { padding: 28px 18px 40px; } .grid { grid-template-columns: 1fr; } section { padding: 20px; } }
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand"><span>api</span> / gateway</div><span class="badge">Service reference</span></header>
+<p class="eyebrow">HTTPS SERVICE</p>
+<h1>Service health API</h1>
+<p class="intro">Check HTTP availability with a JSON health endpoint. The request and response formats are documented below.</p>
+<div class="grid">
+<section aria-labelledby="endpoint-heading">
+<h2 id="endpoint-heading">Health endpoint</h2>
+<p><span class="method">GET</span><a href="/healthz"><code>/healthz</code></a></p>
+<p class="note">Public endpoint returning HTTP 200 with an application/json response.</p>
+<h3>Request</h3>
+<pre><code>curl --fail https://&lt;your-domain&gt;/healthz</code></pre>
+</section>
+<section aria-labelledby="response-heading">
+<h2 id="response-heading">Example response</h2>
+<pre><code>{
+  "status": "ok",
+  "service": "api-gateway"
+}</code></pre>
+<p class="note">This endpoint reports HTTP availability. Application and upstream dependencies require their own checks.</p>
+</section>
+</div>
+<footer>API Gateway · HTTPS · JSON</footer>
+</main>
+</body>
+</html>
+'''
 MANAGED = [BASE, BIN, ENGINE.parent, CADDY, SERVICE, SYNC_UNIT, TIMER, WEB,
-           Path('/usr/local/bin/sb-v52'), Path('/usr/local/bin/sb-sync-cert')]
+           Path('/usr/local/bin/sb-v52'), Path('/usr/local/bin/sb-sync-cert'), BBR_FILE]
 SERVICES = ['caddy', 'sing-box', 'sb-v52-cert-sync.timer']
 
 
 def log(message):
-    print('[v5.2] ' + message, flush=True)
+    print('[v' + VERSION + '] ' + message, flush=True)
 
 
 def run(*args, check=True, capture=False, timeout=60, **kwargs):
-    return subprocess.run([str(a) for a in args], check=check, timeout=timeout,
-                          text=True, capture_output=capture, **kwargs)
+    try:
+        return subprocess.run([str(a) for a in args], check=check, timeout=timeout,
+                              text=True, capture_output=capture, **kwargs)
+    except subprocess.CalledProcessError as e:
+        if e.stderr:
+            print(e.stderr, end='', file=sys.stderr, flush=True)
+        raise
 
 
 def atomic(path, data, mode=0o600, group=None):
@@ -159,6 +233,74 @@ def yes(label, default=False):
     return value == 'y'
 
 
+def select_protocols(s):
+    modes = {'1': (True, True), '2': (True, False), '3': (False, True)}
+    current = (s.get('reality', True), s['hy2'])
+    default = next((key for key, value in modes.items() if value == current), '1')
+    log('部署方式：1) Reality + HY2  2) 仅 Reality  3) 仅 HY2')
+    choice = prompt('选择部署方式', default)
+    if choice not in modes:
+        raise ValueError('部署方式请输入 1、2 或 3')
+    s['reality'], s['hy2'] = modes[choice]
+    s['bbr'] = False
+    if s['reality']:
+        log('BBR 使用系统 TCP 拥塞控制，影响本机新建 TCP 连接，效果取决于线路')
+        s['bbr'] = yes('启用系统 BBR 优化', 'bbr_previous' in s)
+    elif 'bbr_previous' in s:
+        log('本次仅启用 HY2，将恢复此前由本脚本管理的 TCP BBR 设置')
+
+
+def tcp_algorithm():
+    value = TCP_ALGORITHM.read_text().strip()
+    if not re.fullmatch(r'[A-Za-z0-9_]{1,64}', value):
+        raise ValueError('无法识别当前 TCP 拥塞算法')
+    return value
+
+
+def set_tcp_algorithm(value):
+    if not re.fullmatch(r'[A-Za-z0-9_]{1,64}', value):
+        raise ValueError('TCP 拥塞算法值无效')
+    TCP_ALGORITHM.write_text(value + '\n')
+    if tcp_algorithm() != value:
+        raise ValueError('TCP 拥塞算法写入后校验失败')
+
+
+def configure_bbr(s):
+    managed = 'bbr_previous' in s
+    if not s.get('bbr', False) and not managed:
+        return
+    if BBR_FILE.is_symlink() or (BBR_FILE.exists() and BBR_FILE.read_text() != BBR_CONFIG):
+        raise ValueError(f'BBR 文件已由其他工具修改，请先人工检查：{BBR_FILE}')
+    if s['bbr']:
+        available = TCP_AVAILABLE.read_text().split()
+        if 'bbr' not in available and shutil.which('modprobe'):
+            run('modprobe', 'tcp_bbr', check=False, capture=True)
+            available = TCP_AVAILABLE.read_text().split()
+        if 'bbr' not in available:
+            if managed:
+                raise ValueError('当前内核已无法提供此前启用的 BBR，请先人工检查')
+            log('当前内核未提供可用 BBR，跳过该可选优化，继续部署所选协议')
+            s['bbr'] = False
+            return
+        if not managed:
+            if BBR_FILE.exists():
+                raise ValueError('发现 BBR 配置但缺少原值记录，请先人工检查')
+            s['bbr_previous'] = tcp_algorithm()
+            # Persist the original value before any system setting changes.
+            jwrite(STATE, s)
+        atomic(BBR_FILE, BBR_CONFIG, 0o644)
+        set_tcp_algorithm('bbr')
+        log('系统 BBR 已启用，原 TCP 拥塞算法为 ' + s['bbr_previous'])
+        return
+    if tcp_algorithm() == 'bbr':
+        set_tcp_algorithm(s['bbr_previous'])
+        log('已恢复原 TCP 拥塞算法 ' + s['bbr_previous'])
+    else:
+        log('当前 TCP 拥塞算法已被人工更改，保留当前值')
+    remove(BBR_FILE)
+    s.pop('bbr_previous')
+
+
 def domain(value):
     value = value.lower().rstrip('.')
     if len(value) > 253 or '.' not in value:
@@ -211,6 +353,18 @@ def migrate():
 
 
 def validate_state(s):
+    s.setdefault('reality', True)
+    s.setdefault('bbr', False)
+    s.setdefault('api_site', False)
+    for key in ('reality', 'hy2', 'h2', 'grpc', 'bbr', 'api_site'):
+        if not isinstance(s[key], bool):
+            raise ValueError('协议及 BBR 开关必须为布尔值')
+    if not any(s[key] for key in ('reality', 'hy2', 'h2', 'grpc')):
+        raise ValueError('至少启用一种代理协议')
+    if s['bbr'] and not s['reality']:
+        raise ValueError('请在启用 Reality 时选择 BBR')
+    if 'bbr_previous' in s and not re.fullmatch(r'[A-Za-z0-9_]{1,64}', s['bbr_previous']):
+        raise ValueError('BBR 原始算法记录无效')
     for key in ('domain', 'reality_sni'):
         s[key] = domain(s[key])
     try:
@@ -220,7 +374,9 @@ def validate_state(s):
     for key in ('reality_port', 'hy2_port', 'h2_port', 'grpc_port'):
         s[key] = port(s[key])
     # Separate TCP/UDP may technically share a number, but this deployment keeps them separate.
-    active = [s['reality_port']]
+    active = []
+    if s['reality']:
+        active.append(s['reality_port'])
     if s['hy2']:
         active.append(s['hy2_port'])
     if s['h2']:
@@ -240,6 +396,8 @@ def validate_state(s):
         raise ValueError('HY2 密码为空或过长')
     if not re.fullmatch(r'/[A-Za-z0-9/_-]+', s['h2_path']):
         raise ValueError('H2 路径只接受字母、数字、/、_、-')
+    if s['api_site'] and s['h2'] and s['h2_path'] == '/healthz':
+        raise ValueError('/healthz 已用于网站健康接口，请为 H2 选择其他路径')
     if not re.fullmatch(r'[A-Za-z0-9_-]+', s['grpc_service']):
         raise ValueError('gRPC 服务名只接受字母、数字、_、-')
     if s['h2_path'] == '/' + s['grpc_service'] or s['h2_path'].startswith('/' + s['grpc_service'] + '/'):
@@ -291,7 +449,9 @@ def configs(s):
         tls=dict(enabled=True, server_name=s['reality_sni'], reality=dict(enabled=True,
             handshake=dict(server=s['reality_sni'], server_port=443),
             private_key=s['reality_private'], short_id=[s['short_id']])))
-    inbounds = [reality]
+    inbounds = []
+    if s.get('reality', True):
+        inbounds.append(reality)
     if s['hy2']:
         inbounds.append(dict(type='hysteria2', tag='hy2-in', listen='::',
             listen_port=s['hy2_port'], users=[dict(password=s['hy2_password'])],
@@ -299,6 +459,9 @@ def configs(s):
                 certificate_path=str(BASE / 'cert/current/server.crt'),
                 key_path=str(BASE / 'cert/current/server.key'))))
     caddy = f"{s['domain']} {{\n    root * {WEB}\n    file_server\n"
+    if s.get('api_site', False):
+        caddy += ('    header /healthz Content-Type application/json\n'
+                  '    respond /healthz `{"status":"ok","service":"api-gateway"}` 200\n')
     if s['h2']:
         inbounds.append(dict(type='vless', tag='vless-h2-in', listen='127.0.0.1',
             listen_port=s['h2_port'], users=[dict(uuid=s['h2_uuid'])],
@@ -340,12 +503,37 @@ def find_cert(hostname):
     raise ValueError('未找到有效的受信任 Caddy 证书；检查 DNS、80/443、防火墙和 Caddy 日志')
 
 
+
+def prepare_web():
+    # The process umask is 077: mkdir(mode=...) alone cannot grant access.
+    parent = WEB.parent
+    if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+        raise ValueError('网站父目录必须是普通目录：' + str(parent))
+    parent.mkdir(parents=True, exist_ok=True)
+    # Add traversal only to an existing shared parent; preserve other mode bits.
+    parent.chmod((parent.stat().st_mode & 0o7777) | 0o111)
+    WEB.mkdir(parents=True, exist_ok=True)
+    WEB.chmod(0o755)
+
+
+def write_web_page():
+    page = WEB / 'index.html'
+    if page.is_symlink() or (page.exists() and
+            (not page.is_file() or page.read_text(encoding='utf-8', errors='replace') not in (LEGACY_PAGE, API_PAGE))):
+        log('保留已由用户修改的网站首页')
+        return
+    atomic(page, API_PAGE, 0o644)
+
+
 def publish_cert(s):
     crt, key = find_cert(s['domain'])
     # Stage and revalidate a stable pair in case Caddy renewed during the copy.
+    gid = pwd.getpwnam('sing-box').pw_gid
+    BASE.mkdir(parents=True, exist_ok=True)
+    os.chown(BASE, 0, gid)
+    BASE.chmod(0o750)
     root = BASE / 'cert'
     root.mkdir(parents=True, exist_ok=True)
-    gid = pwd.getpwnam('sing-box').pw_gid
     os.chown(root, 0, gid)
     root.chmod(0o750)
     with tempfile.TemporaryDirectory(prefix='.cert-', dir=root) as tmp:
@@ -365,6 +553,7 @@ def publish_cert(s):
         target = root / ident
         target.mkdir(mode=0o750)
         os.chown(target, 0, gid)
+        target.chmod(0o750)
         atomic(target / 'server.crt', a.read_bytes(), 0o640, gid)
         atomic(target / 'server.key', b.read_bytes(), 0o640, gid)
         link = root / ('.link-' + secrets.token_hex(8))
@@ -388,7 +577,10 @@ def snapshot():
     BACKUPS.chmod(0o700)
     target = BACKUPS / (time.strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(3))
     target.mkdir(mode=0o700)
-    manifest = {'format': 1, 'paths': [], 'services': {}}
+    manifest = {'format': 1, 'paths': [], 'services': {},
+                'tcp_congestion_control': tcp_algorithm()}
+    if WEB.parent.is_dir() and not WEB.parent.is_symlink():
+        manifest['web_parent_mode'] = WEB.parent.stat().st_mode & 0o7777
     for index, path in enumerate(MANAGED):
         exists = path.exists() or path.is_symlink()
         entry = dict(path=str(path), exists=exists, item=str(index))
@@ -417,8 +609,26 @@ def restore(target):
     if target.parent != BACKUPS.resolve() or not (target / 'manifest.json').is_file():
         raise ValueError('只能恢复 /var/backups/sb-v52/ 下的完整备份目录')
     manifest = load(target / 'manifest.json')
-    if manifest.get('format') != 1 or [e['path'] for e in manifest['paths']] != [str(p) for p in MANAGED]:
+    paths = [e['path'] for e in manifest['paths']]
+    expected = [str(p) for p in MANAGED]
+    if manifest.get('format') != 1 or paths not in (expected, expected[:-1]):
         raise ValueError('备份清单格式不匹配')
+    for index, entry in enumerate(manifest['paths']):
+        if entry['item'] != str(index):
+            raise ValueError('备份条目编号无效')
+        src = target / entry['item']
+        if entry['exists'] and not (src.exists() or src.is_symlink()):
+            raise ValueError('备份内容缺失：' + entry['path'])
+    algorithm = manifest.get('tcp_congestion_control')
+    legacy_bbr = paths == expected[:-1] and BBR_FILE.exists()
+    if legacy_bbr:
+        if BBR_FILE.is_symlink() or BBR_FILE.read_text() != BBR_CONFIG or not STATE.exists():
+            raise ValueError('恢复旧备份前需要人工检查现有 BBR 配置')
+        algorithm = load(STATE).get('bbr_previous')
+        if not algorithm:
+            raise ValueError('恢复旧备份前需要确认 BBR 原始设置')
+    if algorithm is not None and not re.fullmatch(r'[A-Za-z0-9_]{1,64}', algorithm):
+        raise ValueError('备份中的 TCP 拥塞算法无效')
     run('systemctl', 'stop', 'sb-v52-cert-sync.timer', 'sb-v52-cert-sync.service',
         'sing-box', 'caddy', check=False)
     for entry in manifest['paths']:
@@ -431,6 +641,13 @@ def restore(target):
                 run('cp', '-a', '--', src, path)
             else:
                 run('cp', '-a', '--', src, path)
+    if legacy_bbr:
+        remove(BBR_FILE)
+    if algorithm is not None and tcp_algorithm() != algorithm:
+        set_tcp_algorithm(algorithm)
+    # Optional metadata keeps existing v5.2 backups compatible.
+    if 'web_parent_mode' in manifest and WEB.parent.is_dir() and not WEB.parent.is_symlink():
+        WEB.parent.chmod(manifest['web_parent_mode'])
     run('systemctl', 'daemon-reload')
     for unit, original in manifest['services'].items():
         # Files are restored; disabled or missing pre-install services stay disabled.
@@ -518,10 +735,12 @@ def links(s):
             host = '[' + host + ']'
         return (f'{scheme}://{urllib.parse.quote(credential, safe="")}@{host}:{p}?' +
                 urllib.parse.urlencode(query) + '#' + urllib.parse.quote(label, safe=''))
-    result = [url('vless', s['reality_uuid'], s['address'], s['reality_port'],
-        dict(encryption='none', flow='xtls-rprx-vision', security='reality',
-             sni=s['reality_sni'], fp='chrome', pbk=s['reality_public'],
-             sid=s['short_id'], type='tcp'), 'Reality-' + s['domain'])]
+    result = []
+    if s.get('reality', True):
+        result.append(url('vless', s['reality_uuid'], s['address'], s['reality_port'],
+            dict(encryption='none', flow='xtls-rprx-vision', security='reality',
+                 sni=s['reality_sni'], fp='chrome', pbk=s['reality_public'],
+                 sid=s['short_id'], type='tcp'), 'Reality-' + s['domain']))
     if s['hy2']:
         result.append(url('hysteria2', s['hy2_password'], s['domain'], s['hy2_port'],
                           dict(sni=s['domain']), 'HY2-' + s['domain']))
@@ -557,10 +776,14 @@ def health(s, quiet=False):
         errors.append('证书同步 timer 未运行')
     for args in [(BIN, 'check', '-c', BASE / 'config.json'),
                  ('caddy', 'validate', '--config', CADDY, '--adapter', 'caddyfile')]:
-        if run(*args, check=False, capture=True).returncode:
+        result = run(*args, check=False, capture=True)
+        if result.returncode:
+            if result.stderr:
+                log('配置检查详情：' + result.stderr.strip())
             errors.append('配置检查失败：' + str(args[0]))
-    expected = [('tcp', 80, 'caddy'), ('tcp', 443, 'caddy'),
-                ('tcp', s['reality_port'], 'sing-box')]
+    expected = [('tcp', 80, 'caddy'), ('tcp', 443, 'caddy')]
+    if s.get('reality', True):
+        expected.append(('tcp', s['reality_port'], 'sing-box'))
     if s['hy2']:
         expected.append(('udp', s['hy2_port'], 'sing-box'))
     if s['h2']:
@@ -573,15 +796,27 @@ def health(s, quiet=False):
             errors.append(f'{proto}/{p} 未由 {process} 监听')
     if s['hy2'] and not cert_valid(BASE / 'cert/current/server.crt', BASE / 'cert/current/server.key', s['domain'], 7 * 86400):
         errors.append('HY2 证书无效或将在 7 天内到期')
+    if s.get('bbr', False):
+        if tcp_algorithm() != 'bbr':
+            errors.append('选用的系统 BBR 未生效')
+        if not BBR_FILE.is_file() or BBR_FILE.read_text() != BBR_CONFIG:
+            errors.append('本脚本 BBR 持久化配置不匹配')
+    health_path = '/'
+    if s.get('api_site', False):
+        health_path = '/healthz'
     https = run('curl', '--noproxy', '*', '--fail', '--silent', '--show-error',
         '--max-time', '15', '--resolve', f'{s["domain"]}:443:127.0.0.1',
-        f'https://{s["domain"]}/', check=False, capture=True, timeout=20)
+        f'https://{s["domain"]}{health_path}', check=False, capture=True, timeout=20)
     if https.returncode:
+        log(f'HTTPS 检查 curl 退出码：{https.returncode}')
+        if https.stderr:
+            log('HTTPS 检查详情：' + https.stderr.strip())
         errors.append('本机 HTTPS 检查失败（未跳过证书验证）')
     if errors:
         raise ValueError('; '.join(errors))
     if not quiet:
-        log('服务、配置、进程监听、HTTPS 和证书检查通过。仍需客户端测试 Reality/HY2 实际连接')
+        log('当前系统 TCP 拥塞算法：' + tcp_algorithm())
+        log('服务、配置、进程监听、HTTPS 和证书检查通过。仍需客户端测试所选协议实际连接')
 
 
 def install(args):
@@ -590,21 +825,27 @@ def install(args):
     s = copy.deepcopy(old) if old else dict(domain='', address='', reality_port=8443,
         hy2_port=8444, reality_sni='addons.mozilla.org', h2_port=10001, grpc_port=10002,
         h2_path='/rayh2', grpc_service='vless-grpc', h2=False, grpc=False, hy2=True,
-        sb_version=DEFAULT_SB)
+        reality=True, bbr=False, sb_version=DEFAULT_SB)
+    s['api_site'] = True
     log('已有凭证会保留；H2/gRPC 首次和旧版迁移默认关闭。不会修改防火墙或 SSH')
+    select_protocols(s)
     s['domain'] = domain(prompt('网站/HY2 域名（DNS 必须直指此 VPS，不能经 CDN）', s['domain']))
-    s['address'] = prompt('Reality 连接地址：公网 IP 或直连域名', s['address'] or s['domain'])
-    s['reality_port'] = port(prompt('Reality TCP 端口', str(s['reality_port'])))
-    s['reality_sni'] = domain(prompt('Reality TLS 握手目标/SNI（需可访问并支持 TLS1.3）', s['reality_sni']))
-    s['hy2'] = yes('启用 Hysteria 2', s['hy2'])
+    s['address'] = s['address'] or s['domain']
+    if s['reality']:
+        s['address'] = prompt('Reality 连接地址：公网 IP 或直连域名', s['address'])
+        s['reality_port'] = port(prompt('Reality TCP 端口', str(s['reality_port'])))
+        s['reality_sni'] = domain(prompt('Reality TLS 握手目标/SNI（需可访问并支持 TLS1.3）', s['reality_sni']))
     if s['hy2']:
         s['hy2_port'] = port(prompt('HY2 UDP 端口', str(s['hy2_port'])))
-    s['h2'] = yes('启用可选 H2', s['h2'])
-    if s['h2']:
-        s['h2_path'] = prompt('H2 路径', s['h2_path'])
-    s['grpc'] = yes('启用可选 gRPC', s['grpc'])
-    if s['grpc']:
-        s['grpc_service'] = prompt('gRPC 服务名', s['grpc_service'])
+    if yes('配置高级协议 H2/gRPC', s['h2'] or s['grpc']):
+        s['h2'] = yes('启用可选 H2', s['h2'])
+        if s['h2']:
+            s['h2_path'] = prompt('H2 路径', s['h2_path'])
+        s['grpc'] = yes('启用可选 gRPC', s['grpc'])
+        if s['grpc']:
+            s['grpc_service'] = prompt('gRPC 服务名', s['grpc_service'])
+    else:
+        s['h2'] = s['grpc'] = False
     # Only new installs default to a pinned version. Reconfigure reuses existing executable.
     s['sb_version'] = args.version or s['sb_version']
     if CADDY.exists() and '# Managed by sb-v52' not in CADDY.read_text():
@@ -612,12 +853,22 @@ def install(args):
             raise ValueError('已有 Caddyfile。确认接管其全部站点后用 --adopt-caddy；本次未覆盖')
         if old is not None and '127.0.0.1:10001' not in CADDY.read_text() and not args.adopt_caddy:
             raise ValueError('旧 Caddyfile 不符合原脚本模板，请检查后用 --adopt-caddy')
-    log('需放行 TCP 80/443、Reality 端口以及启用的 HY2 UDP 端口；脚本不自动改规则')
+    required = ['TCP 80/443']
+    if s['reality']:
+        required.append('Reality TCP ' + str(s['reality_port']))
+    if s['hy2']:
+        required.append('HY2 UDP ' + str(s['hy2_port']))
+    log('需放行 ' + '、'.join(required) + '；脚本不自动改规则')
     # Do not steal ports from unrelated processes.
     used = listeners() if shutil.which('ss') else set()
-    wanted = {('tcp', 80): 'caddy', ('tcp', 443): 'caddy', ('tcp', s['reality_port']): 'sing-box'}
+    wanted = {('tcp', 80): 'caddy', ('tcp', 443): 'caddy'}
+    if s['reality']:
+        wanted[('tcp', s['reality_port'])] = 'sing-box'
     if s['hy2']:
         wanted[('udp', s['hy2_port'])] = 'sing-box'
+    for enabled, p in ((s['h2'], s['h2_port']), (s['grpc'], s['grpc_port'])):
+        if enabled:
+            wanted[('tcp', p)] = 'sing-box'
     for proto, p, _, line in used:
         process = wanted.get((proto, p))
         if process and f'"{process}"' not in line:
@@ -656,12 +907,8 @@ def install(args):
             proposed_caddy = tmp / 'Caddyfile'
             atomic(proposed_caddy, caddy, 0o644)
             run('caddy', 'validate', '--config', proposed_caddy, '--adapter', 'caddyfile', capture=True)
-            WEB.mkdir(parents=True, exist_ok=True)
-            WEB.chmod(0o755)
-            atomic(WEB / 'index.html', '<!doctype html><html lang="en"><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>Personal site</title><body><main><h1>Welcome</h1>'
-                '<p>This is a personal website.</p></main></body></html>\n', 0o644)
+            prepare_web()
+            write_web_page()
             atomic(CADDY, caddy, 0o644)
             run('systemctl', 'enable', 'caddy')
             run('systemctl', 'restart', 'caddy')
@@ -687,6 +934,7 @@ def install(args):
             os.chown(BASE, 0, gid)
             BASE.chmod(0o750)
             jwrite(BASE / 'config.json', config, mode=0o640, group=gid)
+            configure_bbr(s)
             jwrite(STATE, s)
             atomic(BASE / 'domain.txt', s['domain'] + '\n')
             atomic(BASE / 'node_info.txt', links(s))
@@ -788,17 +1036,15 @@ def uninstall(args):
         run('systemctl', 'stop', 'sb-v52-cert-sync.service', check=False)
         run('systemctl', 'stop', 'sing-box')
         run('systemctl', 'disable', 'sing-box', 'sb-v52-cert-sync.timer')
+        s['bbr'] = False
+        configure_bbr(s)
         if owned_caddy:
             run('systemctl', 'stop', 'caddy')
             run('systemctl', 'disable', 'caddy')
             remove(CADDY)
             # Keep added personal pages; only delete our exact generated landing page.
             page = WEB / 'index.html'
-            expected_page = ('<!doctype html><html lang="en"><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                '<title>Personal site</title><body><main><h1>Welcome</h1>'
-                '<p>This is a personal website.</p></main></body></html>\n')
-            if page.exists() and page.read_text() == expected_page:
+            if not page.is_symlink() and page.is_file() and page.read_text(encoding='utf-8', errors='replace') in (LEGACY_PAGE, API_PAGE):
                 remove(page)
             if WEB.is_dir() and not any(WEB.iterdir()):
                 WEB.rmdir()
@@ -842,7 +1088,7 @@ def uninstall(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='v5.2 Caddy + Reality + HY2 deployment manager')
+    parser = argparse.ArgumentParser(description='v5.3 Caddy + Reality + HY2 deployment manager')
     parser.add_argument('action', nargs='?', default='install',
         choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall'])
     parser.add_argument('--version')

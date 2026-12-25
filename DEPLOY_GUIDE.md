@@ -2,9 +2,11 @@
 
 本仓库通过 `sci.zdxq.xyz` 从 GitHub raw 分发脚本。仓库为 `goodpcb/sci`，分支为 `main`。
 
+v5.3 提供 Reality + HY2、仅 Reality、仅 HY2 三种部署选择。包含 Reality 时可选系统 BBR，默认关闭。Caddy 网站提供 API 风格首页及 `/healthz` JSON 接口。升级安装脚本时同步更新独立卸载脚本，使 BBR 恢复和备份处理保持一致。
+
 ## 1. 使用更新包
 
-更新包包含以下五个文件，解压后放到仓库根目录：
+更新包包含以下文件，解压后放到仓库根目录，保留测试文件的子目录结构。
 
 ```text
 install.sh
@@ -12,6 +14,8 @@ uninstall.sh
 README.md
 DEPLOY_GUIDE.md
 worker.js
+tests/test_deployment.py
+tests/test_worker.mjs
 ```
 
 包中不包含 `.git`、服务器配置、节点凭证或私钥。覆盖的是项目源码与说明文档，不需要替换本地仓库的 Git 元数据。
@@ -31,7 +35,7 @@ git clone https://github.com/goodpcb/sci.git
 cd sci
 ```
 
-随后将更新包中的五个文件复制到当前仓库根目录，或在当前目录解压更新包。不要覆盖尚未保留的个人改动。
+随后将更新包复制到当前仓库目录，或在当前目录解压更新包。保留已有个人改动后再更新。
 
 ## 2. 检查、提交和推送
 
@@ -43,13 +47,15 @@ bash -n uninstall.sh
 git diff --check
 git diff --stat
 git status --short
+python3 -m unittest discover -s tests -v
+node --test tests/test_worker.mjs
 ```
 
 查看 `git diff`，确认更改符合预期后提交并推送：
 
 ```bash
-git add install.sh uninstall.sh README.md DEPLOY_GUIDE.md worker.js
-git commit -m "feat: add v5.2 deployment hardening and guarded uninstall"
+git add install.sh uninstall.sh README.md DEPLOY_GUIDE.md worker.js tests/test_deployment.py tests/test_worker.mjs
+git commit -m "增加部署协议选项、可恢复 BBR 和 API 风格网站"
 git push origin main
 ```
 
@@ -57,7 +63,7 @@ git push origin main
 
 ## 3. Worker 配置
 
-你现有的 Worker 已指向以下 GitHub raw 根地址，可继续使用：
+默认下载对应以下 GitHub raw 根地址。
 
 ```text
 https://raw.githubusercontent.com/goodpcb/sci/main
@@ -70,10 +76,12 @@ https://raw.githubusercontent.com/goodpcb/sci/main
 | `https://sci.zdxq.xyz/` | `install.sh` |
 | `https://sci.zdxq.xyz/uninstall` | `uninstall.sh` |
 | `https://sci.zdxq.xyz/un` | `uninstall.sh` |
+| `https://sci.zdxq.xyz/?version=v5.2` | `v5.2` 标签中的 `install.sh` |
+| `https://sci.zdxq.xyz/uninstall?version=v5.2` | `v5.2` 标签中的 `uninstall.sh` |
 
-仅更新仓库中的两个脚本即可使用这些路由，不必为了新版安装器改动现有 Worker。
+无 `version` 参数或 `version=latest` 时跟随 `main`，`version=v5.2` 等参数读取对应 Git 标签。标签创建后保持固定。脚本版本参数与安装器选择 Sing-Box 核心的 `--version` 参数分别使用。
 
-如希望使用改进版，将本仓库 [worker.js](worker.js) 的完整内容复制到 Cloudflare Worker 编辑器后部署，保留原有 `sci.zdxq.xyz` 域名绑定。把文件提交到 GitHub **不会自动部署 Worker**。
+版本选择需要将本仓库 [worker.js](worker.js) 部署到现有 Worker，并保留 `sci.zdxq.xyz` 域名绑定及当前兼容设置。GitHub 提交与 Cloudflare Worker 部署分别执行。日后仅更新安装或卸载脚本时，默认下载会随 `main` 更新。
 
 改进版增加：
 
@@ -81,8 +89,17 @@ https://raw.githubusercontent.com/goodpcb/sci/main
 - 仅接受 GET/HEAD；其他方法返回 405。
 - GitHub HTTP 错误保留对应状态码；请求异常返回 502。
 - 对上游请求设置超时，并对返回脚本设置 `Cache-Control: no-store`。
+- `version=v5.2` 或 `version=5.2` 选择固定标签，并返回 `X-Script-Ref` 便于核对。
 
 GitHub raw 仍可能存在上游缓存，不能把响应缓存头理解成所有更新都会立即生效。推送后先核对 Worker 返回的文件内容再执行。
+
+若 curl 得到带 `Cf-Mitigated: challenge` 的 403，说明请求被 Cloudflare 人机验证拦截。此时可使用 README 中的 GitHub 直链。分发域名供命令行下载时，需要在 Cloudflare 的防护配置中允许相应下载请求。
+
+## 版本标签发布
+
+首次保留旧版时，将 `v5.2` 标签固定到原始提交 `1b4035d6d6dc7e7d46f80f9acaa7efc1dfa224d2`。该快照安装脚本标记为 5.2.1，独立卸载脚本标记为 5.2。
+
+新版本完成检查后，为相应提交创建新的版本标签，并将提交推送到 `main`。例如本次发布使用 `v5.3`，后续改动使用新的版本号。已存在标签的目标提交先核对，保留原版本内容。
 
 ## 4. 推送后核对下载
 
