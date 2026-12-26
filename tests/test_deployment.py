@@ -55,6 +55,7 @@ class DeploymentTests(unittest.TestCase):
         self.manager.SERVICES = ['sing-box']
         self.manager.TCP_ALGORITHM.write_text('cubic\n')
         self.manager.TCP_AVAILABLE.write_text('reno cubic bbr\n')
+        self.manager.APT_LOG_DIR = self.root / 'apt-logs'
         self.manager.log = lambda message: None
         self.calls = []
         self.manager.run = self.fake_run
@@ -73,6 +74,8 @@ class DeploymentTests(unittest.TestCase):
             stdout = 'PrivateKey: ' + 'A' * 43 + '\nPublicKey: ' + 'B' * 43 + '\n'
         if len(args) == 2 and args[1] == 'version':
             stdout = 'sing-box version 1.14.3\n'
+        if args[:2] == ('systemctl', 'show') and 'LoadState' in args:
+            stdout = 'loaded\n'
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr='')
 
     def install_mode(self, mode, bbr='n', fail_health=False):
@@ -84,6 +87,7 @@ class DeploymentTests(unittest.TestCase):
             manager.CADDY, manager.SERVICE, manager.SYNC_UNIT, manager.TIMER,
             manager.WEB, manager.BBR_FILE]
         manager.preflight = lambda: None
+        manager.dns_precheck = lambda *args: None
         manager.ensure_user = lambda: 1000
         manager.download = lambda version, path: path.write_bytes(b'test executable')
         manager.find_cert = lambda hostname: (self.root / 'server.crt', self.root / 'server.key')
@@ -120,6 +124,24 @@ class DeploymentTests(unittest.TestCase):
                 raise ValueError('simulated health failure')
             manager.health = failed_health
         args = types.SimpleNamespace(version=None, adopt_caddy=False)
+        # Simulate state transitions rather than reporting every unit as active:
+        # rollback must verify the actual pre-install service state.
+        units = {name: dict(active=True, enabled=True) for name in manager.SERVICES}
+        original_run = manager.run
+
+        def stateful_run(*command, **kwargs):
+            if command[0] == 'systemctl' and command[1] in ('start', 'stop', 'restart', 'enable', 'disable'):
+                for unit in command[2:]:
+                    state = units.setdefault(unit, dict(active=False, enabled=False))
+                    if command[1] in ('start', 'stop', 'restart'):
+                        state['active'] = command[1] != 'stop'
+                    else:
+                        state['enabled'] = command[1] == 'enable'
+            return original_run(*command, **kwargs)
+
+        manager.run = stateful_run
+        manager.status = lambda unit, kind='is-active': units.get(unit, {}).get(
+            'enabled' if kind == 'is-enabled' else 'active', False)
         with patch.object(manager.os, 'chown', create=True), patch.object(manager.time, 'sleep'):
             manager.install(args)
         return prompts, manager.load(manager.STATE)
@@ -370,6 +392,281 @@ class DeploymentTests(unittest.TestCase):
         self.state.update(h2=True, h2_path='/healthz')
         with self.assertRaises(ValueError):
             self.manager.validate_state(self.state)
+
+
+class ReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = load_manager()
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.manager.APT_LOG_DIR = self.root / 'logs'
+        self.messages = []
+        self.manager.log = self.messages.append
+        self.clock = 0
+
+    def sleep(self, seconds):
+        self.clock += seconds
+
+    def apt_run(self, outcomes, action='update', **options):
+        calls = []
+
+        def execute(*args, **kwargs):
+            calls.append((args, kwargs))
+            code, message = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+            kwargs['stdout'].write(message)
+            return subprocess.CompletedProcess(args, code)
+
+        with patch.object(self.manager, 'run', side_effect=execute), \
+                patch.object(self.manager.time, 'monotonic', side_effect=lambda: self.clock), \
+                patch.object(self.manager.time, 'sleep', side_effect=self.sleep):
+            self.manager.apt(action, lock_timeout=10, timeout=30, **options)
+        return calls
+
+    def test_update_lists_lock_retries_and_preserves_attempt_logs(self):
+        locked = 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 12 (apt-get)\n'
+        calls = self.apt_run([(100, locked), (0, 'indexes ready\n')])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.clock, 5)
+        report = next(self.manager.APT_LOG_DIR.iterdir()).read_text()
+        self.assertIn(locked.strip(), report)
+        self.assertIn('indexes ready', report)
+        self.assertEqual(calls[0][1]['env']['LC_ALL'], 'C')
+
+    def test_install_passes_native_dpkg_wait_and_preserves_budget(self):
+        calls = self.apt_run([(0, 'installed\n')], action='install')
+        self.assertIn('DPkg::Lock::Timeout=10', calls[0][0])
+        self.assertIn('-y', calls[0][0])
+        self.assertEqual(calls[0][1]['timeout'], 30)
+
+    def test_lock_timeout_is_bounded_and_explains_retry(self):
+        locked = 'E: Could not get lock /var/lib/dpkg/lock-frontend - open (11: Resource temporarily unavailable)\n'
+        with self.assertRaisesRegex(ValueError, '锁等待超时') as caught:
+            self.apt_run([(100, locked)])
+        self.assertEqual(self.clock, 10)
+        self.assertIn('日志：', str(caught.exception))
+        self.assertIn('/var/lib/dpkg/lock-frontend', str(caught.exception))
+
+    def test_non_lock_error_is_not_retried(self):
+        with self.assertRaisesRegex(ValueError, 'NO_PUBKEY'):
+            self.apt_run([(100, 'E: The following signatures could not be verified: NO_PUBKEY\n')])
+        self.assertEqual(self.clock, 0)
+
+    def test_permission_error_on_lock_file_is_not_retried(self):
+        with self.assertRaisesRegex(ValueError, 'Permission denied'):
+            self.apt_run([(100, 'E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)\n')])
+        self.assertEqual(self.clock, 0)
+
+    def test_apt_execution_timeout_keeps_diagnostic_log(self):
+        def timeout(*args, **kwargs):
+            kwargs['stdout'].write('mirror connection stalled\n')
+            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+        with patch.object(self.manager, 'run', side_effect=timeout):
+            with self.assertRaisesRegex(ValueError, 'mirror connection stalled'):
+                self.manager.apt('update')
+
+    def test_apt_log_written_by_real_subprocess(self):
+        original_run = self.manager.run
+
+        def fake_apt(*args, **kwargs):
+            return original_run(self.manager.sys.executable, '-c',
+                                'print("apt child output")', **kwargs)
+        with patch.object(self.manager, 'run', side_effect=fake_apt):
+            self.manager.apt('update')
+        self.assertIn('apt child output', next(self.manager.APT_LOG_DIR.iterdir()).read_text())
+
+    def dns(self, records, local, egress=None, expected=()):
+        with patch.object(self.manager, 'resolve_addresses', return_value=records), \
+                patch.object(self.manager, 'local_public_addresses', return_value=local), \
+                patch.object(self.manager, 'public_egress_address', return_value=egress):
+            self.manager.dns_precheck('example.com', expected)
+
+    def test_dns_rejects_no_records(self):
+        with self.assertRaisesRegex(ValueError, '没有可用'):
+            self.dns({4: set(), 6: set()}, set())
+
+    def test_dns_rejects_wrong_a_and_shows_current_resolution(self):
+        with self.assertRaisesRegex(ValueError, '8.8.8.8'):
+            self.dns({4: {'8.8.8.8'}, 6: set()}, {'1.1.1.1'})
+        self.assertIn('A=8.8.8.8', self.messages[0])
+
+    def test_dns_correct_a_does_not_hide_wrong_aaaa(self):
+        with self.assertRaisesRegex(ValueError, 'AAAA.*不一致'):
+            self.dns({4: {'1.1.1.1'}, 6: {'2606:4700:4700::1111'}},
+                     {'1.1.1.1', '2001:4860:4860::8888'})
+
+    def test_dns_checks_every_address_not_just_first_match(self):
+        with self.assertRaisesRegex(ValueError, '8.8.8.8'):
+            self.dns({4: {'1.1.1.1', '8.8.8.8'}, 6: set()}, {'1.1.1.1'})
+
+    def test_dns_accepts_ipv6_only_and_multiple_local_addresses(self):
+        self.dns({4: set(), 6: {'2606:4700:4700::1111', '2001:4860:4860::8888'}},
+                 {'2606:4700:4700::1111', '2001:4860:4860::8888'})
+
+    def test_dns_explicit_expected_ip_supports_nat(self):
+        self.dns({4: {'1.1.1.1'}, 6: set()}, {'8.8.8.8'}, expected=['1.1.1.1'])
+
+    def test_dns_aaaa_without_server_ipv6_fails_early(self):
+        with self.assertRaisesRegex(ValueError, '未发现公网 IPv6'):
+            self.dns({4: {'1.1.1.1'}, 6: {'2606:4700:4700::1111'}}, {'1.1.1.1'})
+
+    def test_dns_explicit_ipv6_allows_routed_nat_address(self):
+        self.dns({4: {'1.1.1.1'}, 6: {'2606:4700:4700::1111'}}, {'1.1.1.1'},
+                 expected=['2606:4700:4700::1111'])
+
+    def test_invalid_expected_ip_is_rejected_before_changes(self):
+        with self.assertRaisesRegex(ValueError, '公网'):
+            self.dns({4: {'1.1.1.1'}, 6: set()}, {'1.1.1.1'}, expected=['127.0.0.1'])
+
+    def test_dns_unknown_egress_warns_instead_of_guessing(self):
+        self.dns({4: {'1.1.1.1'}, 6: set()}, None)
+        self.assertTrue(any('无法确认 A' in message for message in self.messages))
+
+    def test_dns_query_timeout_is_reported_before_install(self):
+        with patch.object(self.manager, 'run', side_effect=subprocess.TimeoutExpired('DNS', 15)):
+            with self.assertRaisesRegex(ValueError, '尚未修改部署'):
+                self.manager.resolve_addresses('example.com')
+
+    def test_dns_temporary_error_is_not_treated_as_absent_aaaa(self):
+        response = subprocess.CompletedProcess([], 0, stdout=json.dumps(
+            {'4': ['1.1.1.1'], '6': [], 'errors': ['6: temporary failure']}))
+        with patch.object(self.manager, 'run', return_value=response):
+            with self.assertRaisesRegex(ValueError, 'temporary failure'):
+                self.manager.resolve_addresses('example.com')
+
+    def test_dns_failure_precedes_snapshot_and_apt(self):
+        state = sample_state()
+        with patch.object(self.manager, 'preflight'), \
+                patch.object(self.manager, 'migrate', return_value=state), \
+                patch.object(self.manager, 'prompt', side_effect=lambda label, default='': default), \
+                patch.object(self.manager, 'dns_precheck', side_effect=ValueError('DNS mismatch')), \
+                patch.object(self.manager, 'snapshot') as snapshot, \
+                patch.object(self.manager, 'apt') as apt:
+            with self.assertRaisesRegex(ValueError, 'DNS mismatch'):
+                self.manager.install(types.SimpleNamespace(version=None, adopt_caddy=False))
+        snapshot.assert_not_called()
+        apt.assert_not_called()
+
+    def test_missing_unit_is_not_an_error_but_permission_failure_is(self):
+        with patch.object(self.manager, 'run', return_value=subprocess.CompletedProcess(
+                [], 1, stdout='not-found\n', stderr='')):
+            self.assertFalse(self.manager.unit_exists('missing.service'))
+        with patch.object(self.manager, 'run', return_value=subprocess.CompletedProcess(
+                [], 1, stdout='', stderr='Access denied')):
+            with self.assertRaisesRegex(ValueError, 'Access denied'):
+                self.manager.unit_exists('caddy')
+
+    def restore_fixture(self, active=False, enabled=False):
+        manager = self.manager
+        manager.BACKUPS = self.root / 'backups'
+        manager.BASE = self.root / 'managed'
+        manager.BBR_FILE = self.root / 'bbr'
+        manager.WEB = self.root / 'web'
+        manager.MANAGED = [manager.BASE]
+        manager.BASE.write_text('current files')
+        target = manager.BACKUPS / 'test'
+        target.mkdir(parents=True)
+        (target / '0').write_text('original files')
+        manager.jwrite(target / 'manifest.json', dict(format=1, paths=[
+            dict(path=str(manager.BASE), item='0', exists=True)],
+            services={'caddy': dict(active=active, enabled=enabled)}))
+
+        def execute(*args, **kwargs):
+            if args[0] == 'cp':
+                shutil.copy2(args[3], args[4])
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+        manager.run = execute
+        return target
+
+    def test_restore_missing_units_is_quiet_and_restores_files(self):
+        target = self.restore_fixture()
+        with patch.object(self.manager, 'unit_exists', return_value=False), \
+                patch.object(self.manager, 'run', wraps=self.manager.run) as run:
+            self.manager.restore(target)
+        self.assertEqual(self.manager.BASE.read_text(), 'original files')
+        self.assertFalse(any(call.args[:2] == ('systemctl', 'stop') for call in run.call_args_list))
+        self.assertIn('重跑可直接复用', self.messages[-1])
+
+    def test_restore_stop_failure_preserves_current_files(self):
+        target = self.restore_fixture()
+
+        def fail_stop(*args, **kwargs):
+            raise subprocess.CalledProcessError(1, args, stderr='Access denied')
+        with patch.object(self.manager, 'unit_exists', return_value=True), \
+                patch.object(self.manager, 'run', side_effect=fail_stop):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.manager.restore(target)
+        self.assertEqual(self.manager.BASE.read_text(), 'current files')
+        self.assertFalse(any('已恢复' in message for message in self.messages))
+
+    def test_restore_missing_previously_active_service_is_failure(self):
+        target = self.restore_fixture(active=True, enabled=True)
+        with patch.object(self.manager, 'unit_exists', return_value=False):
+            with self.assertRaisesRegex(ValueError, '原服务 caddy 缺失'):
+                self.manager.restore(target)
+
+    def test_restore_unexpected_active_service_is_not_success(self):
+        target = self.restore_fixture()
+        with patch.object(self.manager, 'unit_exists', return_value=True), \
+                patch.object(self.manager, 'status', side_effect=lambda unit, kind='is-active': kind == 'is-active'):
+            with self.assertRaisesRegex(ValueError, '未恢复原启用/运行状态'):
+                self.manager.restore(target)
+        self.assertFalse(any('已恢复' in message for message in self.messages))
+
+    def test_restore_enable_failure_is_not_ignored(self):
+        target = self.restore_fixture(enabled=True)
+        original_run = self.manager.run
+
+        def execute(*args, **kwargs):
+            if args[:2] == ('systemctl', 'enable'):
+                raise subprocess.CalledProcessError(1, args, stderr='enable denied')
+            return original_run(*args, **kwargs)
+        with patch.object(self.manager, 'unit_exists', return_value=True), \
+                patch.object(self.manager, 'status', return_value=False), \
+                patch.object(self.manager, 'run', side_effect=execute):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.manager.restore(target)
+        self.assertFalse(any('已恢复' in message for message in self.messages))
+
+    def test_rollback_failure_preserves_original_cause_and_backup(self):
+        with patch.object(self.manager, 'restore', side_effect=ValueError('service restore failed')):
+            with self.assertRaises(RuntimeError) as caught:
+                self.manager.rollback_after_failure('/backup/path', ValueError('APT lock timeout'))
+        message = str(caught.exception)
+        for expected in ('APT lock timeout', 'service restore failed', '/backup/path'):
+            self.assertIn(expected, message)
+
+    def test_certificate_timeout_contains_caddy_errors(self):
+        with patch.object(self.manager, 'find_cert', side_effect=ValueError('not ready')), \
+                patch.object(self.manager, 'status', return_value=True), \
+                patch.object(self.manager, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout='ACME challenge failed: connection refused', stderr='')), \
+                patch.object(self.manager.time, 'monotonic', side_effect=lambda: self.clock), \
+                patch.object(self.manager.time, 'sleep', side_effect=self.sleep):
+            with self.assertRaisesRegex(ValueError, 'connection refused'):
+                self.manager.wait_for_certificate('example.com', timeout=6)
+        self.assertEqual(self.clock, 6)
+
+    def test_stopped_caddy_fails_without_waiting_full_timeout(self):
+        with patch.object(self.manager, 'find_cert', side_effect=ValueError('not ready')), \
+                patch.object(self.manager, 'status', return_value=False), \
+                patch.object(self.manager, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout='caddy failed to start', stderr='')), \
+                patch.object(self.manager.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(ValueError, 'Caddy 服务已停止'):
+                self.manager.wait_for_certificate('example.com')
+        sleep.assert_not_called()
+
+    def test_ready_certificate_does_not_read_journal(self):
+        with patch.object(self.manager, 'find_cert', return_value=('cert', 'key')), \
+                patch.object(self.manager, 'run') as run:
+            self.manager.wait_for_certificate('example.com')
+        run.assert_not_called()
+
+    def test_diagnostics_redact_repository_credentials(self):
+        text = self.manager.diagnostic_tail('E: failed https://user:password@repo.example.com/pkg')
+        self.assertNotIn('password', text)
+        self.assertIn('https://***@repo.example.com/pkg', text)
 
 
 if __name__ == '__main__':

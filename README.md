@@ -1,8 +1,8 @@
-# Sing-Box + Caddy v5.3 部署套件
+# Sing-Box + Caddy v5.3.1 部署套件
 
 面向个人 VPS 的交互部署脚本。默认选择 **Reality + Hysteria 2**，也可选择仅 Reality 或仅 HY2。包含 Reality 时会询问是否启用系统 BBR，默认关闭。网站提供 API 风格首页及 JSON 健康接口，H2 和 gRPC 放在高级选项。通过 Cloudflare Worker `sci.zdxq.xyz` 分发安装、卸载脚本。
 
-脚本当前版本为 **v5.3**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
+脚本当前版本为 **v5.3.1**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
 
 ## 下载版本选择
 
@@ -13,6 +13,7 @@
 | 最新版 | `https://sci.zdxq.xyz/` | `https://sci.zdxq.xyz/uninstall` |
 | 固定 v5.2 | `https://sci.zdxq.xyz/?version=v5.2` | `https://sci.zdxq.xyz/uninstall?version=v5.2` |
 | 固定 v5.3 | `https://sci.zdxq.xyz/?version=v5.3` | `https://sci.zdxq.xyz/uninstall?version=v5.3` |
+| 固定 v5.3.1 | `https://sci.zdxq.xyz/?version=v5.3.1` | `https://sci.zdxq.xyz/uninstall?version=v5.3.1` |
 
 `version=5.2` 与 `version=v5.2` 等效，`version=latest` 选择最新版。不存在的版本返回 404，非法版本格式或重复版本参数返回 400。响应头 `X-Script-Ref` 显示选择的分支或标签。
 
@@ -30,6 +31,24 @@ curl --proto '=https' --tlsv1.2 -fSL --retry 2 https://raw.githubusercontent.com
 ```
 
 已有 VPS 更新到所下载版本时，执行 `bash -n install.sh && sudo bash install.sh install`，按提示保留原域名和端口。下载新版后运行安装命令会更新服务器上的管理程序及配置，已运行的部署按用户执行时机更新。
+
+## v5.3.1 安装可靠性修复
+
+- APT 安装等待 dpkg 锁，更新索引单独对列表锁冲突重试，锁等待最多 300 秒。不会删除锁文件、终止系统更新，软件源/签名等非锁错误不会按锁占用重试。
+- APT 操作完整输出保存在 `/var/log/sb-v52/` 的独立日志中，失败后展示原因、日志末尾与文件位置。日志包含系统软件源信息，仅 root 可读；卸载及回滚保留日志。
+- 在备份和软件安装之前检查域名 A、AAAA，展示系统解析器返回的全部地址，逐个与本机公网接口地址比较。无记录、明确不匹配、错误 AAAA 或查询失败时提前退出。查询最多 15 秒；系统解析结果不等于证书机构看到的 DNS 传播结果。
+- NAT、路由附加 IP 等特殊环境可重复使用 `--expected-ip IP`，按 IPv4/IPv6 分别覆盖该族的预期地址。无法取得接口地址时尝试通过 `api4.ipify.org` / `api6.ipify.org` 识别公网出口，每次最多 5 秒；出口地址不能证明入站映射，无法确认时会明确警告，不凭猜测拒绝 IPv4 部署。
+- IPv4 正确不会掩盖错误 AAAA；存在 AAAA 而本机没有可识别公网 IPv6、也未取得 IPv6 出口时提前退出，特殊 IPv6 映射使用 `--expected-ip` 明确指定。
+- 证书申请保留 180 秒上限，Caddy 停止时提前报错；失败摘要包含本次等待期间最近的 Caddy 日志，便于排查端口、域名和 CA 错误。DNS 预检不能证明公网 TCP 80/443 入站可达。
+- 回滚跳过不存在的 unit，检查停止、启用及启动操作与最终服务状态。真实恢复失败会报告原始错误和备份位置，不输出恢复成功。已安装的软件包及新建账户仍保留，重跑可复用。
+
+特殊网络示例，填写你实际控制并已映射到 VPS 的公网地址：
+
+```bash
+sudo bash install.sh install --expected-ip 你的公网IPv4 --expected-ip 你的公网IPv6
+```
+
+默认仍使用交互 SSH 安装；本次未增加 cloud-init/Ansible 非交互部署入口。`--yes` 仍仅用于卸载确认。
 
 ## v5.3 部署选项
 

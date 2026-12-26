@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# v5.3: selectable deployment and guarded uninstall with BBR restoration.
+# v5.3.1: verified rollback and guarded uninstall with BBR restoration.
 # Requires Debian 12/13 or Ubuntu 22.04/24.04, systemd, amd64/arm64.
 # bash install.sh --help
 set -Eeuo pipefail
@@ -48,7 +48,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = '5.3'
+VERSION = '5.3.1'
 DEFAULT_SB = '1.14.3'
 PINNED = {
     'amd64': 'e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee',
@@ -64,6 +64,7 @@ SERVICE = Path('/etc/systemd/system/sing-box.service')
 SYNC_UNIT = Path('/etc/systemd/system/sb-v52-cert-sync.service')
 TIMER = Path('/etc/systemd/system/sb-v52-cert-sync.timer')
 WEB = Path('/var/www/sb-v52')
+APT_LOG_DIR = Path('/var/log/sb-v52')
 BBR_FILE = Path('/etc/sysctl.d/90-sb-v52-bbr.conf')
 BBR_CONFIG = '# Managed by sb-v52\nnet.ipv4.tcp_congestion_control = bbr\n'
 TCP_ALGORITHM = Path('/proc/sys/net/ipv4/tcp_congestion_control')
@@ -149,6 +150,187 @@ def run(*args, check=True, capture=False, timeout=60, **kwargs):
         if e.stderr:
             print(e.stderr, end='', file=sys.stderr, flush=True)
         raise
+
+
+def diagnostic_tail(text, lines=12):
+    # Repository URLs can contain credentials; do not echo their user information.
+    text = re.sub(r'(https?://)[^/\s@]+@', r'\1***@', text)
+    return '\n'.join(text.splitlines()[-lines:])
+
+
+def apt(action, *packages, lock_timeout=300, timeout=900):
+    if APT_LOG_DIR.is_symlink():
+        raise ValueError('拒绝写入符号链接日志目录：' + str(APT_LOG_DIR))
+    APT_LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=action + '-', suffix='.log', dir=APT_LOG_DIR)
+    path = Path(name)
+    started = time.monotonic()
+    lock_deadline = started + lock_timeout
+    deadline = started + timeout
+    environment = dict(os.environ, LC_ALL='C')
+    log(f'APT {action}，锁最多等待 {lock_timeout} 秒；日志：{path}')
+    # APT owns its locks. Retry only a reported lock conflict, never remove locks
+    # or stop unattended-upgrades. update's lists lock needs this separate retry.
+    with os.fdopen(fd, 'w', encoding='utf-8') as output:
+        while True:
+            offset = output.tell()
+            remaining = max(0, int(lock_deadline - time.monotonic()))
+            command = ['apt-get', '-o', f'DPkg::Lock::Timeout={remaining}', action]
+            if action == 'install':
+                command.append('-y')
+            command.extend(packages)
+            try:
+                result = run(*command, check=False, timeout=max(0.1, deadline - time.monotonic()),
+                             stdout=output, stderr=subprocess.STDOUT, env=environment)
+            except subprocess.TimeoutExpired as exc:
+                output.flush()
+                tail = diagnostic_tail(path.read_text(errors='replace'))
+                raise ValueError(f'APT {action} 执行超时；日志：{path}\n{tail}') from exc
+            output.flush()
+            with path.open(encoding='utf-8', errors='replace') as report:
+                report.seek(offset)
+                text = report.read()
+            if result.returncode == 0:
+                return
+            locked = ('/var/lib/apt/lists/lock' in text or '/var/lib/dpkg/lock' in text
+                      or '/var/cache/apt/archives/lock' in text) and any(
+                marker in text for marker in ('held by process', 'Resource temporarily unavailable',
+                                               'is another process using it'))
+            remaining = min(lock_deadline, deadline) - time.monotonic()
+            if locked and remaining > 0:
+                log(f'系统包管理器正在更新，等待锁释放（剩余 {int(remaining)} 秒）')
+                time.sleep(min(5, remaining))
+                continue
+            reason = ('系统包管理器锁等待超时，请等待自动更新完成后重跑' if locked
+                      else '软件源、网络或软件包处理失败；请根据下方原始错误排查')
+            raise ValueError(f'APT {action} 失败，退出码 {result.returncode}：{reason}。'
+                             f'日志：{path}\n{diagnostic_tail(text)}')
+
+
+def resolve_addresses(hostname):
+    # getaddrinfo has no portable per-call timeout. Bound both families in a child
+    # process, without AI_ADDRCONFIG (which can hide a wrongly configured AAAA).
+    source = '''import json, socket, sys
+result = {'4': [], '6': [], 'errors': []}
+for key, family in [('4', socket.AF_INET), ('6', socket.AF_INET6)]:
+    try:
+        result[key] = sorted({r[4][0] for r in socket.getaddrinfo(
+            sys.argv[1], None, family, socket.SOCK_STREAM, 0, 0)})
+    except socket.gaierror as exc:
+        if exc.errno not in (socket.EAI_NONAME, getattr(socket, 'EAI_NODATA', socket.EAI_NONAME)):
+            result['errors'].append(key + ': ' + str(exc))
+print(json.dumps(result))
+'''
+    try:
+        result = run(sys.executable, '-c', source, hostname, capture=True, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError('DNS 查询超过 15 秒，请检查本机 DNS 后重试；尚未修改部署') from exc
+    data = json.loads(result.stdout)
+    if data['errors']:
+        raise ValueError('DNS 查询失败：' + '; '.join(data['errors']) + '；尚未修改部署')
+    return {family: {str(ipaddress.ip_address(value)) for value in data[str(family)]}
+            for family in (4, 6)}
+
+
+def local_public_addresses():
+    if not shutil.which('ip'):
+        return None
+    try:
+        result = run('ip', '-j', 'address', 'show', check=False, capture=True, timeout=5)
+        if result.returncode:
+            return None
+        return {str(ipaddress.ip_address(item['local']))
+                for interface in json.loads(result.stdout)
+                for item in interface.get('addr_info', [])
+                if item.get('local') and ipaddress.ip_address(item['local']).is_global}
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def public_egress_address(family):
+    # Discovery is best effort. An egress address alone is not proof of the
+    # inbound address on NAT or machines with several routed addresses.
+    source = '''import urllib.request, sys
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(sys.argv[1], timeout=4) as response:
+    print(response.read(128).decode('ascii').strip())
+'''
+    try:
+        result = run(sys.executable, '-c', source, f'https://api{family}.ipify.org',
+                     capture=True, check=False, timeout=5)
+        address = ipaddress.ip_address(result.stdout.strip())
+        if result.returncode == 0 and address.version == family and address.is_global:
+            return str(address)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def dns_precheck(hostname, expected_ips=()):
+    records = resolve_addresses(hostname)
+    log('DNS 预检：' + hostname + ' A=' + (', '.join(sorted(records[4])) or '无')
+        + '；AAAA=' + (', '.join(sorted(records[6])) or '无'))
+    if not records[4] and not records[6]:
+        raise ValueError('域名没有可用的 A/AAAA 记录，请先解析到 VPS；尚未修改部署')
+    explicit = {4: set(), 6: set()}
+    for value in expected_ips:
+        address = ipaddress.ip_address(value)
+        if not address.is_global:
+            raise ValueError('--expected-ip 需要可从公网访问的 IP 地址')
+        explicit[address.version].add(str(address))
+    local = local_public_addresses()
+    for family, label in ((4, 'A'), (6, 'AAAA')):
+        if not records[family]:
+            continue
+        known = explicit[family] or {value for value in (local or ())
+                                      if ipaddress.ip_address(value).version == family}
+        if known:
+            mismatch = records[family] - known
+            if mismatch:
+                raise ValueError(f'{label} 记录与预期/本机公网地址不一致：'
+                                 f'{", ".join(sorted(mismatch))}；预期：{", ".join(sorted(known))}。'
+                                 '请修正解析、关闭 CDN 代理；特殊网络可用 --expected-ip 明确指定。'
+                                 '尚未修改部署')
+        else:
+            egress = public_egress_address(family)
+            if egress and records[family] == {egress}:
+                log(f'{label} 与检测到的公网出口地址一致：{egress}')
+            elif family == 6 and local is not None and not egress:
+                raise ValueError('域名存在 AAAA 记录，但本机未发现公网 IPv6，且未取得 IPv6 出口地址。'
+                                 '请修正/删除错误 AAAA；NAT IPv6 等特殊网络可用 --expected-ip 指定。'
+                                 '尚未修改部署')
+            else:
+                log(f'警告：无法确认 {label} 是否指向本机（公网出口：{egress or "未取得"}）。'
+                    'NAT/多 IP 可用 --expected-ip 指定预期地址；错误 AAAA 应修正或删除')
+    log('DNS 预检结束；此检查不能证明公网 TCP 80/443 入站可达或 DNS 已全网生效')
+
+
+def unit_exists(unit):
+    result = run('systemctl', 'show', unit, '-p', 'LoadState', '--value',
+                 check=False, capture=True)
+    state = result.stdout.strip()
+    if state == 'not-found':
+        return False
+    if result.returncode or state not in ('loaded', 'masked'):
+        raise ValueError(f'无法确认服务 {unit} 的状态：{state}；'
+                         + diagnostic_tail(result.stderr or 'systemctl show 失败'))
+    return True
+
+
+def failure_summary(exc):
+    if isinstance(exc, subprocess.CalledProcessError):
+        message = f'{Path(str(exc.cmd[0])).name} 退出码 {exc.returncode}'
+        return message + ('\n' + diagnostic_tail(exc.stderr, 6) if exc.stderr else '')
+    return str(exc) or type(exc).__name__
+
+
+def rollback_after_failure(backup, original):
+    log('部署操作失败，开始自动恢复')
+    try:
+        restore(backup)
+    except BaseException as recovery:
+        raise RuntimeError('原始错误：' + failure_summary(original) + '\n自动恢复失败：'
+                           + failure_summary(recovery) + f'\n请保留备份并人工检查：{backup}') from recovery
 
 
 def atomic(path, data, mode=0o600, group=None):
@@ -629,8 +811,11 @@ def restore(target):
             raise ValueError('恢复旧备份前需要确认 BBR 原始设置')
     if algorithm is not None and not re.fullmatch(r'[A-Za-z0-9_]{1,64}', algorithm):
         raise ValueError('备份中的 TCP 拥塞算法无效')
-    run('systemctl', 'stop', 'sb-v52-cert-sync.timer', 'sb-v52-cert-sync.service',
-        'sing-box', 'caddy', check=False)
+    for unit in ('sb-v52-cert-sync.timer', 'sb-v52-cert-sync.service', 'sing-box', 'caddy'):
+        if unit_exists(unit):
+            # Missing units are normal on a fresh VPS. A real stop failure must
+            # abort before deleting files, rather than being hidden as noise.
+            run('systemctl', 'stop', unit, capture=True)
     for entry in manifest['paths']:
         path = Path(entry['path'])
         remove(path)
@@ -648,13 +833,21 @@ def restore(target):
     # Optional metadata keeps existing v5.2 backups compatible.
     if 'web_parent_mode' in manifest and WEB.parent.is_dir() and not WEB.parent.is_symlink():
         WEB.parent.chmod(manifest['web_parent_mode'])
-    run('systemctl', 'daemon-reload')
+    run('systemctl', 'daemon-reload', capture=True)
     for unit, original in manifest['services'].items():
         # Files are restored; disabled or missing pre-install services stay disabled.
-        run('systemctl', 'enable' if original['enabled'] else 'disable', unit, check=False)
+        if not unit_exists(unit):
+            if original['active'] or original['enabled']:
+                raise ValueError(f'恢复失败：原服务 {unit} 缺失；请检查备份 {target}')
+            continue
+        if status(unit, 'is-enabled') != original['enabled']:
+            run('systemctl', 'enable' if original['enabled'] else 'disable', unit, capture=True)
         if original['active']:
-            run('systemctl', 'start', unit)
-    log('已恢复文件和原服务启用/运行状态。APT 安装的包及新建服务账户不会卸载')
+            run('systemctl', 'start', unit, capture=True)
+        if (status(unit) != original['active']
+                or status(unit, 'is-enabled') != original['enabled']):
+            raise ValueError(f'恢复失败：{unit} 未恢复原启用/运行状态；请检查备份 {target}')
+    log('已恢复文件和原服务启用/运行状态。APT 已安装的 Caddy 等包及新建账户保留，重跑可直接复用')
 
 
 def ensure_user():
@@ -819,6 +1012,36 @@ def health(s, quiet=False):
         log('服务、配置、进程监听、HTTPS 和证书检查通过。仍需客户端测试所选协议实际连接')
 
 
+def wait_for_certificate(hostname, timeout=180, since=None):
+    started = time.time() if since is None else since
+    deadline = time.monotonic() + timeout
+    last_progress = -30
+    while True:
+        try:
+            find_cert(hostname)
+            return
+        except ValueError:
+            pass
+        remaining = deadline - time.monotonic()
+        if not status('caddy') or remaining <= 0:
+            # Collect diagnostics before rollback replaces Caddy's configuration.
+            try:
+                report = run('journalctl', '-u', 'caddy', '--since', f'@{int(started)}',
+                             '-n', '40', '--no-pager', '-o', 'cat', check=False,
+                             capture=True, timeout=10)
+                details = diagnostic_tail(report.stdout or report.stderr or '暂无 Caddy 日志')
+            except (OSError, subprocess.TimeoutExpired):
+                details = '无法读取 Caddy 日志，请运行 journalctl -u caddy -n 40 --no-pager'
+            reason = 'Caddy 服务已停止' if remaining > 0 else '正式证书申请超时'
+            raise ValueError(reason + '；请检查域名 A/AAAA、公网 TCP 80/443 和 CA 返回信息。'
+                             '不会生成 insecure 链接。\n最近 Caddy 日志：\n' + details)
+        elapsed = int(timeout - remaining)
+        if elapsed - last_progress >= 30:
+            log(f'等待正式证书：{elapsed}/{timeout} 秒')
+            last_progress = elapsed
+        time.sleep(min(3, remaining))
+
+
 def install(args):
     preflight()
     old = migrate()
@@ -846,6 +1069,7 @@ def install(args):
             s['grpc_service'] = prompt('gRPC 服务名', s['grpc_service'])
     else:
         s['h2'] = s['grpc'] = False
+    dns_precheck(s['domain'], getattr(args, 'expected_ip', None) or ())
     # Only new installs default to a pinned version. Reconfigure reuses existing executable.
     s['sb_version'] = args.version or s['sb_version']
     if CADDY.exists() and '# Managed by sb-v52' not in CADDY.read_text():
@@ -875,8 +1099,8 @@ def install(args):
             raise ValueError(f'{proto}/{p} 已被其他进程占用')
     backup = snapshot()
     try:
-        run('apt-get', 'update', timeout=600)
-        run('apt-get', 'install', '-y', 'ca-certificates', 'curl', 'openssl',
+        apt('update', timeout=600)
+        apt('install', 'ca-certificates', 'curl', 'openssl',
             'iproute2', 'util-linux', 'passwd', 'caddy', timeout=900)
         gid = ensure_user()
         with tempfile.TemporaryDirectory(prefix='sb-v52-') as tmp:
@@ -911,18 +1135,10 @@ def install(args):
             write_web_page()
             atomic(CADDY, caddy, 0o644)
             run('systemctl', 'enable', 'caddy')
+            certificate_started = time.time()
             run('systemctl', 'restart', 'caddy')
             # Real trusted website certificate is required even if HY2 is disabled.
-            for attempt in range(60):
-                try:
-                    find_cert(s['domain'])
-                    break
-                except ValueError:
-                    if attempt % 10 == 0:
-                        log(f'等待正式证书：{attempt * 3}/180 秒')
-                    time.sleep(3)
-            else:
-                raise ValueError('正式证书申请超时；恢复旧配置，不生成 insecure 链接')
+            wait_for_certificate(s['domain'], since=certificate_started)
             if s['hy2']:
                 publish_cert(s)
             proposed = tmp / 'config.json'
@@ -949,9 +1165,8 @@ def install(args):
             health(s)
         log('安装成功。节点在 /etc/sing-box/node_info.txt；管理命令 sb-v52 --help')
         log('备份包含密钥，请妥善保管。安全补丁和 Caddy 更新仍需自行维护')
-    except BaseException:
-        log('部署失败，开始自动恢复')
-        restore(backup)
+    except BaseException as exc:
+        rollback_after_failure(backup, exc)
         raise
 
 
@@ -977,8 +1192,8 @@ def upgrade(args):
             s['sb_version'] = args.version
             jwrite(STATE, s)
             log('升级成功。需要时可 sb-v52 rollback --backup ' + str(backup))
-        except BaseException:
-            restore(backup)
+        except BaseException as exc:
+            rollback_after_failure(backup, exc)
             raise
 
 
@@ -1081,19 +1296,20 @@ def uninstall(args):
             'sb-v52-cert-sync.timer', check=False)
         log(f'卸载完成。备份保留在 {backup}，内含私钥，请妥善保管')
         log('需要恢复时，使用下载的 install.sh rollback --backup ' + str(backup))
-    except BaseException:
-        log('卸载失败，恢复卸载前状态')
-        restore(backup)
+    except BaseException as exc:
+        rollback_after_failure(backup, exc)
         raise
 
 
 def main():
-    parser = argparse.ArgumentParser(description='v5.3 Caddy + Reality + HY2 deployment manager')
+    parser = argparse.ArgumentParser(description='v5.3.1 Caddy + Reality + HY2 deployment manager')
     parser.add_argument('action', nargs='?', default='install',
         choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall'])
     parser.add_argument('--version')
     parser.add_argument('--backup')
     parser.add_argument('--adopt-caddy', action='store_true')
+    parser.add_argument('--expected-ip', action='append', type=str, metavar='IP',
+                        help='预期的域名公网 IP，可重复；用于 NAT、多 IP 等特殊网络')
     parser.add_argument('--yes', action='store_true', help='卸载时跳过交互确认')
     args = parser.parse_args()
     if os.geteuid() != 0:
