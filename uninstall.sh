@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# v5.3.1: verified rollback and guarded uninstall with BBR restoration.
-# Requires Debian 12/13 or Ubuntu 22.04/24.04, systemd, amd64/arm64.
+# v5.3.2: Ubuntu 26.04 support and guarded uninstall with verified rollback.
+# Requires Debian 12/13 or Ubuntu 22.04/24.04/26.04, systemd, amd64/arm64.
 # bash install.sh --help
 set -Eeuo pipefail
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -48,7 +48,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = '5.3.1'
+VERSION = '5.3.2'
 DEFAULT_SB = '1.14.3'
 PINNED = {
     'amd64': 'e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee',
@@ -372,8 +372,11 @@ def preflight():
             key, value = line.split('=', 1)
             release[key] = value.strip('"')
     if (release.get('ID'), release.get('VERSION_ID')) not in {
-            ('debian', '12'), ('debian', '13'), ('ubuntu', '22.04'), ('ubuntu', '24.04')}:
-        raise ValueError('仅支持 Debian 12/13、Ubuntu 22.04/24.04')
+            ('debian', '12'), ('debian', '13'), ('ubuntu', '22.04'),
+            ('ubuntu', '24.04'), ('ubuntu', '26.04')}:
+        detected = release.get('PRETTY_NAME') or ' '.join(
+            release.get(key, '未知') for key in ('ID', 'VERSION_ID'))
+        raise ValueError(f'当前系统：{detected}。仅支持 Debian 12/13、Ubuntu 22.04/24.04/26.04')
     if not Path('/run/systemd/system').exists():
         raise ValueError('需要运行中的 systemd；不支持普通容器/非 systemd 环境')
     if platform.machine() not in ('x86_64', 'aarch64'):
@@ -1302,7 +1305,7 @@ def uninstall(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='v5.3.1 Caddy + Reality + HY2 deployment manager')
+    parser = argparse.ArgumentParser(description='v5.3.2 Caddy + Reality + HY2 deployment manager')
     parser.add_argument('action', nargs='?', default='install',
         choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall'])
     parser.add_argument('--version')

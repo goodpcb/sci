@@ -408,6 +408,42 @@ class ReliabilityTests(unittest.TestCase):
     def sleep(self, seconds):
         self.clock += seconds
 
+    def preflight(self, release, systemd=True, arch='x86_64'):
+        with patch.object(self.manager.os, 'geteuid', return_value=0, create=True), \
+                patch.object(Path, 'read_text', return_value=release), \
+                patch.object(Path, 'exists', return_value=systemd), \
+                patch.object(Path, 'is_symlink', return_value=False), \
+                patch.object(self.manager.platform, 'machine', return_value=arch), \
+                patch.object(self.manager, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout='', stderr='')):
+            self.manager.preflight()
+
+    def test_preflight_accepts_ubuntu_2604_point_release_on_both_architectures(self):
+        release = 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n'
+        for arch in ('x86_64', 'aarch64'):
+            with self.subTest(arch=arch):
+                self.preflight(release, arch=arch)
+
+    def test_preflight_existing_supported_releases_still_pass(self):
+        for identifier, version in [('debian', '12'), ('debian', '13'),
+                                     ('ubuntu', '22.04'), ('ubuntu', '24.04')]:
+            with self.subTest(identifier=identifier, version=version):
+                self.preflight(f'ID={identifier}\nVERSION_ID="{version}"\n')
+
+    def test_preflight_does_not_admit_unknown_versions_or_derivatives(self):
+        for identifier, version in [('ubuntu', '20.04'), ('ubuntu', '26.10'),
+                                     ('debian', '14'), ('linuxmint', '26.04')]:
+            with self.subTest(identifier=identifier, version=version):
+                with self.assertRaisesRegex(ValueError, f'当前系统：{identifier} {version}'):
+                    self.preflight(f'ID={identifier}\nID_LIKE=ubuntu\nVERSION_ID="{version}"\n')
+
+    def test_preflight_ubuntu_2604_still_requires_systemd_and_supported_cpu(self):
+        release = 'ID=ubuntu\nVERSION_ID="26.04"\n'
+        with self.assertRaisesRegex(ValueError, 'systemd'):
+            self.preflight(release, systemd=False)
+        with self.assertRaisesRegex(ValueError, 'amd64 / arm64'):
+            self.preflight(release, arch='riscv64')
+
     def apt_run(self, outcomes, action='update', **options):
         calls = []
 

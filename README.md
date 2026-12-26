@@ -1,8 +1,8 @@
-# Sing-Box + Caddy v5.3.1 部署套件
+# Sing-Box + Caddy v5.3.2 部署套件
 
 面向个人 VPS 的交互部署脚本。默认选择 **Reality + Hysteria 2**，也可选择仅 Reality 或仅 HY2。包含 Reality 时会询问是否启用系统 BBR，默认关闭。网站提供 API 风格首页及 JSON 健康接口，H2 和 gRPC 放在高级选项。通过 Cloudflare Worker `sci.zdxq.xyz` 分发安装、卸载脚本。
 
-脚本当前版本为 **v5.3.1**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
+脚本当前版本为 **v5.3.2**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
 
 ## 下载版本选择
 
@@ -14,6 +14,7 @@
 | 固定 v5.2 | `https://sci.zdxq.xyz/?version=v5.2` | `https://sci.zdxq.xyz/uninstall?version=v5.2` |
 | 固定 v5.3 | `https://sci.zdxq.xyz/?version=v5.3` | `https://sci.zdxq.xyz/uninstall?version=v5.3` |
 | 固定 v5.3.1 | `https://sci.zdxq.xyz/?version=v5.3.1` | `https://sci.zdxq.xyz/uninstall?version=v5.3.1` |
+| 固定 v5.3.2 | `https://sci.zdxq.xyz/?version=v5.3.2` | `https://sci.zdxq.xyz/uninstall?version=v5.3.2` |
 
 `version=5.2` 与 `version=v5.2` 等效，`version=latest` 选择最新版。不存在的版本返回 404，非法版本格式或重复版本参数返回 400。响应头 `X-Script-Ref` 显示选择的分支或标签。
 
@@ -31,6 +32,12 @@ curl --proto '=https' --tlsv1.2 -fSL --retry 2 https://raw.githubusercontent.com
 ```
 
 已有 VPS 更新到所下载版本时，执行 `bash -n install.sh && sudo bash install.sh install`，按提示保留原域名和端口。下载新版后运行安装命令会更新服务器上的管理程序及配置，已运行的部署按用户执行时机更新。
+
+## v5.3.2 Ubuntu 26.04 支持
+
+增加 Ubuntu `26.04` LTS 的发行版识别，覆盖 `/etc/os-release` 中 `VERSION_ID="26.04"` 的 26.04.1 等点版本。保留 root、systemd、CPU 架构、配置归属与服务 override 检查，不自动放行其他新版本或衍生发行版。未知系统报错会显示实际发行版名称。
+
+已核对 Ubuntu 官方 [26.04 Python 3](https://packages.ubuntu.com/resolute/python3) 和 [Caddy 软件包](https://packages.ubuntu.com/resolute/caddy) 信息。Caddy 位于 universe，VPS 的现有 APT 源需要启用该组件；本脚本不会自动增加软件源。新增版本识别和保护条件回归测试，Ubuntu 26.04 的完整安装、证书与协议实连仍需 VPS 验证。
 
 ## v5.3.1 安装可靠性修复
 
@@ -92,7 +99,7 @@ BBR 原始算法保存在状态文件，持久化配置位于 `/etc/sysctl.d/90-
 
 ## 支持环境
 
-- Debian 12 / 13，Ubuntu 22.04 / 24.04。
+- Debian 12 / 13，Ubuntu 22.04 / 24.04 / 26.04。
 - CPU：amd64（x86_64）或 arm64（aarch64）。
 - 需要 root 权限、Python 3 和运行中的 systemd；不支持普通非 systemd 容器。
 - 需要可用的 APT 源，以及访问 GitHub Releases、ACME 证书服务和所选 Reality 握手目标的网络。
@@ -222,7 +229,7 @@ v5.3 已通过 27 项回归检查，并在 Windows 环境使用真实 Sing-Box `
 
 Worker 下载入口通过 `node --test tests/test_worker.mjs` 验证，7 项检查覆盖最新版、固定版本、卸载 HEAD 请求、非法版本、未知路径、上游 404 和请求失败。
 
-**四个目标 Linux 系统的实际 VPS 安装、BBR 内核生效与重启持久化、代理端到端连接仍待验证。** 安装后的 `health` 检查覆盖本机服务、配置、进程监听、HTTPS 和证书，仍需使用客户端分别测试实际启用的协议。
+**上述目标 Linux 系统的完整 VPS 安装、BBR 内核生效与重启持久化、代理端到端连接仍待验证。** 已有新机失败与回滚的实测反馈用于补充回归，不代表所有发行版完成验收。安装后的 `health` 检查覆盖本机服务、配置、进程监听、HTTPS 和证书，仍需使用客户端分别测试实际启用的协议。
 
 ## 仓库与 Worker 部署
 

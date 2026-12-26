@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# v5.3.1: bounded APT lock waits, DNS preflight and verified rollback.
+# v5.3.2: admit Ubuntu 26.04 LTS while retaining systemd and architecture checks.
 # v5.2: Caddy + Reality + Hysteria2; H2/gRPC optional; uninstall supported.
-# Requires Debian 12/13 or Ubuntu 22.04/24.04, systemd, amd64/arm64.
+# Requires Debian 12/13 or Ubuntu 22.04/24.04/26.04, systemd, amd64/arm64.
 # bash install.sh --help
 set -Eeuo pipefail
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
@@ -35,7 +35,8 @@ health 是本机配置/服务/监听/HTTPS/证书检查，仍须客户端测试�
 迁移会短暂重启服务；保留原脚本四种协议的凭证，但 H2/gRPC 默认关闭。
 APT 锁最多等待 300 秒；失败摘要包含原因，完整日志保存在 /var/log/sb-v52/。
 安装前检查 A/AAAA；DNS 预检不能证明公网 80/443 入站可达。
-当前脚本版本为 v5.3.1，默认 Sing-Box 1.14.3。
+支持 Debian 12/13、Ubuntu 22.04/24.04/26.04，需要运行中的 systemd。
+当前脚本版本为 v5.3.2，默认 Sing-Box 1.14.3。
 
 HELP
     exit 0
@@ -73,7 +74,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = '5.3.1'
+VERSION = '5.3.2'
 DEFAULT_SB = '1.14.3'
 PINNED = {
     'amd64': 'e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee',
@@ -397,8 +398,11 @@ def preflight():
             key, value = line.split('=', 1)
             release[key] = value.strip('"')
     if (release.get('ID'), release.get('VERSION_ID')) not in {
-            ('debian', '12'), ('debian', '13'), ('ubuntu', '22.04'), ('ubuntu', '24.04')}:
-        raise ValueError('仅支持 Debian 12/13、Ubuntu 22.04/24.04')
+            ('debian', '12'), ('debian', '13'), ('ubuntu', '22.04'),
+            ('ubuntu', '24.04'), ('ubuntu', '26.04')}:
+        detected = release.get('PRETTY_NAME') or ' '.join(
+            release.get(key, '未知') for key in ('ID', 'VERSION_ID'))
+        raise ValueError(f'当前系统：{detected}。仅支持 Debian 12/13、Ubuntu 22.04/24.04/26.04')
     if not Path('/run/systemd/system').exists():
         raise ValueError('需要运行中的 systemd；不支持普通容器/非 systemd 环境')
     if platform.machine() not in ('x86_64', 'aarch64'):
@@ -1327,7 +1331,7 @@ def uninstall(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='v5.3.1 Caddy + Reality + HY2 deployment manager')
+    parser = argparse.ArgumentParser(description='v5.3.2 Caddy + Reality + HY2 deployment manager')
     parser.add_argument('action', nargs='?', default='install',
         choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall'])
     parser.add_argument('--version')

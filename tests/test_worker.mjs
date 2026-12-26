@@ -27,7 +27,7 @@ test('default and explicit latest use main for every supported download path', a
 });
 
 test('both version spellings select the fixed Git tag', async t => {
-    for (const version of ['v5.2', '5.2', 'v5.3', '5.3', 'v5.3.1', '5.3.1']) {
+    for (const version of ['v5.2', '5.2', 'v5.3', '5.3', 'v5.3.1', '5.3.1', 'v5.3.2', '5.3.2']) {
         const ref = version.startsWith('v') ? version : 'v' + version;
         const upstream = t.mock.method(globalThis, 'fetch', async (url, options) => {
             assert.equal(url, `https://raw.githubusercontent.com/goodpcb/sci/${ref}/install.sh`);
