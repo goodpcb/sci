@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# v5.3.2: admit Ubuntu 26.04 LTS while retaining systemd and architecture checks.
+# v5.4.0 preview: optional, independently managed swap with recovery.
 # v5.2: Caddy + Reality + Hysteria2; H2/gRPC optional; uninstall supported.
 # Requires Debian 12/13 or Ubuntu 22.04/24.04/26.04, systemd, amd64/arm64.
 # bash install.sh --help
 set -Eeuo pipefail
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     cat <<'HELP'
-用法：sudo bash install.sh [install|upgrade|health|sync-cert|links|rollback|uninstall] [选项]
+用法：sudo bash install.sh [install|upgrade|health|sync-cert|links|rollback|uninstall|swap] [选项]
 install          首次安装 / 从原 v5.1 迁移 / 交互重新配置（保留凭证）
 upgrade          只升级 Sing-Box，需 --version 1.14.x，保留配置
 health           检查服务、配置、监听端口、HTTPS 和证书有效期
 sync-cert        同步 Caddy 正式证书；内容改变才重启 Sing-Box
 links            显示分享链接（含敏感凭证）
 uninstall        备份后卸载本脚本管理的部署；保留系统包、账户与备份
---yes            卸载时跳过输入 UNINSTALL 的确认
+--yes            卸载或 Swap 变更时跳过交互确认
+swap             独立 Swap 菜单；也可 swap status|add|resize|remove|recover
+--size 1G        Swap 大小，支持整数 M/G（128M—64G）；创建/调整时使用
 rollback         恢复指定备份，需 --backup /var/backups/sb-v52/时间戳
 --version X      明确选择稳定 1.14.x；默认固定 1.14.3
 --adopt-caddy     允许备份并接管现有 Caddyfile；会替换其中原有站点
@@ -36,7 +38,9 @@ health 是本机配置/服务/监听/HTTPS/证书检查，仍须客户端测试�
 APT 锁最多等待 300 秒；失败摘要包含原因，完整日志保存在 /var/log/sb-v52/。
 安装前检查 A/AAAA；DNS 预检不能证明公网 80/443 入站可达。
 支持 Debian 12/13、Ubuntu 22.04/24.04/26.04，需要运行中的 systemd。
-当前脚本版本为 v5.3.2，默认 Sing-Box 1.14.3。
+Swap 默认不启用；只修改本脚本创建的 Swap，节点卸载与回滚保留 Swap。
+Swap 操作无需重启；需要运行中的 systemd 和 ext4/XFS 文件系统。
+当前脚本版本为 v5.4.0-preview，默认 Sing-Box 1.14.3。
 
 HELP
     exit 0
@@ -66,6 +70,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -74,7 +79,7 @@ import time
 import urllib.parse
 import uuid
 
-VERSION = '5.3.2'
+VERSION = '5.4.0-preview'
 DEFAULT_SB = '1.14.3'
 PINNED = {
     'amd64': 'e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee',
@@ -95,6 +100,16 @@ BBR_FILE = Path('/etc/sysctl.d/90-sb-v52-bbr.conf')
 BBR_CONFIG = '# Managed by sb-v52\nnet.ipv4.tcp_congestion_control = bbr\n'
 TCP_ALGORITHM = Path('/proc/sys/net/ipv4/tcp_congestion_control')
 TCP_AVAILABLE = Path('/proc/sys/net/ipv4/tcp_available_congestion_control')
+SWAP_DIR = Path('/var/lib/sb-v52-swap')
+SWAP_FILE = SWAP_DIR / 'swapfile'
+SWAP_OLD = SWAP_DIR / 'swapfile.previous'
+SWAP_STATE = SWAP_DIR / 'state.json'
+FSTAB = Path('/etc/fstab')
+PROC_SWAPS = Path('/proc/swaps')
+MEMINFO = Path('/proc/meminfo')
+SWAPPINESS = Path('/proc/sys/vm/swappiness')
+SWAP_MARKER = '# sb-v52-managed-swap'
+MIB = 1024 * 1024
 LEGACY_PAGE = ('<!doctype html><html lang="en"><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width,initial-scale=1">'
     '<title>Personal site</title><body><main><h1>Welcome</h1>'
@@ -389,7 +404,7 @@ def status(unit, kind='is-active'):
     return run('systemctl', kind, unit, check=False, capture=True).returncode == 0
 
 
-def preflight():
+def system_preflight():
     if os.geteuid() != 0:
         raise ValueError('需要 root 权限')
     release = {}
@@ -407,6 +422,10 @@ def preflight():
         raise ValueError('需要运行中的 systemd；不支持普通容器/非 systemd 环境')
     if platform.machine() not in ('x86_64', 'aarch64'):
         raise ValueError('仅支持 amd64 / arm64')
+
+
+def preflight():
+    system_preflight()
     for path in MANAGED:
         if path.is_symlink():
             raise ValueError(f'拒绝覆盖符号链接：{path}')
@@ -420,6 +439,341 @@ def preflight():
                     capture=True).stdout.strip()
         if drops:
             raise ValueError(f'{unit} 存在自定义 override，请人工合并后再安装：{drops}')
+
+
+def swap_size(value):
+    match = re.fullmatch(r'([1-9][0-9]*)([MG])(?:I?B)?', value.strip().upper())
+    if not match:
+        raise ValueError('Swap 大小请输入整数及单位，例如 512M、1G、2GiB')
+    size = int(match[1]) * MIB * (1024 if match[2] == 'G' else 1)
+    if not 128 * MIB <= size <= 64 * 1024 * MIB:
+        raise ValueError('Swap 大小范围为 128M—64G')
+    return size
+
+
+def memory_status():
+    return {key: int(value.split()[0]) * 1024
+            for key, value in (line.split(':', 1) for line in MEMINFO.read_text().splitlines())}
+
+
+def active_swaps():
+    result = {}
+    for line in PROC_SWAPS.read_text().splitlines()[1:]:
+        parts = line.split()
+        if len(parts) != 5:
+            raise ValueError('无法解析 /proc/swaps，停止 Swap 变更')
+        name = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), parts[0])
+        result[name] = dict(kind=parts[1], size=int(parts[2]) * 1024,
+                            used=int(parts[3]) * 1024, priority=int(parts[4]))
+    return result
+
+
+def swap_identity(path, expected=None, partial=False):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError('Swap 文件必须是 root 独占的普通文件（0600、无硬链接）：' + str(path))
+    actual = dict(device=info.st_dev, inode=info.st_ino, size=info.st_size)
+    if expected and (actual['device'] != expected['device'] or actual['inode'] != expected['inode']
+                     or (not partial and actual['size'] != expected['size'])):
+        raise ValueError('Swap 文件已被替换或修改，不自动操作：' + str(path))
+    return actual
+
+
+def swap_guard():
+    for path in (SWAP_DIR, *SWAP_DIR.parents, FSTAB):
+        if path.is_symlink():
+            raise ValueError('Swap 管理拒绝符号链接路径：' + str(path))
+    if SWAP_DIR.exists():
+        info = SWAP_DIR.stat()
+        if (not SWAP_DIR.is_dir() or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o077):
+            raise ValueError('Swap 管理目录必须由 root 独占（0700）：' + str(SWAP_DIR))
+    if not FSTAB.is_file() or FSTAB.stat().st_uid != 0 or FSTAB.stat().st_nlink != 1:
+        raise ValueError('需要 root 拥有的普通 /etc/fstab，未修改系统')
+
+
+def swap_state():
+    if not SWAP_STATE.exists():
+        if SWAP_STATE.is_symlink():
+            raise ValueError('Swap 状态文件是符号链接')
+        return None
+    swap_identity(SWAP_STATE)
+    state = load(SWAP_STATE)
+    if (state.get('format') != 1 or state.get('owner') != 'sb-v52-swap'
+            or state.get('phase') not in ('ready', 'creating', 'resizing', 'removing')):
+        raise ValueError('Swap 状态文件格式不匹配，未操作未知 Swap')
+    for key in ('old', 'new', 'retired'):
+        item = state.get(key)
+        if item is not None and (not isinstance(item, dict) or set(item) != {'device', 'inode', 'size'}
+                or any(not isinstance(item[k], int) or item[k] < 0 for k in item)):
+            raise ValueError('Swap 文件归属记录不完整')
+    if not isinstance(state.get('was_active'), bool):
+        raise ValueError('Swap 原始运行状态缺失')
+    required = 'new' if state['phase'] == 'ready' else 'old'
+    if state['phase'] != 'creating' and state.get(required) is None:
+        raise ValueError('Swap 状态缺少当前文件的归属记录')
+    return state
+
+
+def swap_fstab_text(enable):
+    text = FSTAB.read_text()
+    entry = f'{SWAP_FILE} none swap sw,nofail 0 0 {SWAP_MARKER}'
+    lines, count = [], 0
+    for line in text.splitlines(keepends=True):
+        parts = line.split()
+        if SWAP_MARKER in line or (parts and parts[0] == str(SWAP_FILE)):
+            if line.strip() != entry:
+                raise ValueError('fstab 中的 Swap 条目已由人工或其他工具管理，未覆盖')
+            count += 1
+        else:
+            lines.append(line)
+    if count > 1:
+        raise ValueError('fstab 中存在重复的脚本 Swap 条目，请先人工检查')
+    if bool(count) == enable:
+        return text, text
+    result = ''.join(lines)
+    if enable:
+        result += ('' if not result or result.endswith('\n') else '\n') + entry + '\n'
+    return text, result
+
+
+def swap_fstab(enable):
+    before, after = swap_fstab_text(enable)
+    if before != after:
+        metadata = FSTAB.stat()
+        if FSTAB.read_text() != before:
+            raise ValueError('fstab 已被并发修改，请稍后重试')
+        atomic(FSTAB, after, stat.S_IMODE(metadata.st_mode), group=metadata.st_gid)
+        run('systemctl', 'daemon-reload', capture=True)
+
+
+def swap_memory_check(path):
+    item = active_swaps().get(str(path))
+    if item is not None:
+        available = memory_status().get('MemAvailable', 0)
+        required = item['used'] + 128 * MIB
+        if available < required:
+            raise ValueError(f'可用内存不足以安全停用 Swap：需要已用量加 128MiB 余量，'
+                             f'当前可用 {available // MIB}MiB，需要 {required // MIB}MiB；本次未强制停用')
+
+
+def swap_off(path):
+    if str(path) not in active_swaps():
+        return
+    swap_memory_check(path)
+    run('swapoff', '--', path, capture=True, timeout=120)
+    if str(path) in active_swaps():
+        raise ValueError('swapoff 后仍处于活动状态，保留文件：' + str(path))
+
+
+def swap_on(path):
+    if str(path) not in active_swaps():
+        run('swapon', '--', path, capture=True)
+    if str(path) not in active_swaps():
+        raise ValueError('swapon 后未检测到活动 Swap，保留状态供恢复')
+
+
+def swap_remove_file(path, identity, partial=False):
+    if path.exists() or path.is_symlink():
+        swap_identity(path, identity, partial=partial)
+        if str(path) in active_swaps():
+            raise ValueError('拒绝删除仍在使用的 Swap：' + str(path))
+        path.unlink()
+
+
+def swap_recover():
+    state = swap_state()
+    if state is None:
+        log('没有待恢复的脚本 Swap 操作')
+        return
+    phase = state['phase']
+    if phase == 'ready':
+        swap_identity(SWAP_FILE, state['new'])
+        swap_fstab(True)
+        swap_on(SWAP_FILE)
+        if state.get('retired'):
+            swap_remove_file(SWAP_OLD, state['retired'])
+            state.pop('retired')
+            jwrite(SWAP_STATE, state)
+        return
+    if phase == 'creating':
+        if state.get('new') and (SWAP_FILE.exists() or SWAP_FILE.is_symlink()):
+            swap_identity(SWAP_FILE, state['new'], partial=True)
+            swap_off(SWAP_FILE)
+        elif not state.get('new') and (SWAP_FILE.exists() or SWAP_FILE.is_symlink()):
+            raise ValueError('发现无法确认归属的未完成 Swap 文件，请人工检查')
+        elif str(SWAP_FILE) in active_swaps():
+            raise ValueError('未完成的 Swap 文件缺失但仍活动，请人工检查')
+        swap_fstab(False)
+        if state.get('new'):
+            swap_remove_file(SWAP_FILE, state['new'], partial=True)
+        SWAP_STATE.unlink()
+        log('已撤销未完成的 Swap 创建')
+        return
+    if SWAP_OLD.exists() or SWAP_OLD.is_symlink():
+        swap_identity(SWAP_OLD, state['old'])
+        if state.get('new') and (SWAP_FILE.exists() or SWAP_FILE.is_symlink()):
+            swap_identity(SWAP_FILE, state['new'], partial=True)
+            swap_off(SWAP_FILE)
+            swap_remove_file(SWAP_FILE, state['new'], partial=True)
+        elif not state.get('new') and (SWAP_FILE.exists() or SWAP_FILE.is_symlink()):
+            raise ValueError('发现无法确认归属的替换 Swap 文件，请人工检查')
+        elif str(SWAP_FILE) in active_swaps():
+            raise ValueError('替换 Swap 文件缺失但仍活动，请人工检查')
+        os.replace(SWAP_OLD, SWAP_FILE)
+    elif phase == 'removing' and not SWAP_FILE.exists():
+        if str(SWAP_FILE) in active_swaps():
+            raise ValueError('Swap 文件缺失但仍活动，请人工检查')
+        swap_fstab(False)
+        SWAP_STATE.unlink()
+        log('已完成中断的 Swap 删除')
+        return
+    swap_identity(SWAP_FILE, state['old'])
+    swap_fstab(True)
+    if state['was_active']:
+        swap_on(SWAP_FILE)
+    state.update(phase='ready', new=state['old'], old=None)
+    jwrite(SWAP_STATE, state)
+    log('已恢复原 Swap 文件、大小和持久化设置')
+
+
+def swap_status():
+    memory = memory_status()
+    log(f'物理内存 {memory.get("MemTotal", 0) // MIB}MiB；'
+        f'可用 {memory.get("MemAvailable", 0) // MIB}MiB；'
+        f'swappiness={SWAPPINESS.read_text().strip()}（本功能不修改此值）')
+    entries = active_swaps()
+    for name, item in entries.items():
+        owner = '脚本路径' if name == str(SWAP_FILE) else '系统/其他工具'
+        log(f'{name}：{item["size"] // MIB}MiB，已用 {item["used"] // MIB}MiB，'
+            f'优先级 {item["priority"]}，{owner}')
+    if not entries:
+        log('当前没有活动 Swap')
+    state = swap_state()
+    if state:
+        log('脚本 Swap 状态：' + state['phase'])
+        if state['phase'] == 'ready':
+            try:
+                swap_identity(SWAP_FILE, state['new'])
+                before, after = swap_fstab_text(True)
+                log(f'脚本文件 {state["new"]["size"] // MIB}MiB；'
+                    + ('已配置开机启用' if before == after else '未配置开机启用'))
+            except (OSError, ValueError) as exc:
+                log('脚本 Swap 文件/持久化配置需人工检查：' + str(exc))
+        if state['phase'] != 'ready' or state.get('retired'):
+            log('存在未完成操作；请运行 swap recover 后再修改')
+        elif str(SWAP_FILE) not in entries:
+            log('脚本 Swap 当前未启用；可用 swap recover 检查，或删除后重新创建')
+    else:
+        log('尚未创建由本脚本管理的 Swap；已有系统 Swap 保持原样')
+
+
+def swap_allocate(size, state):
+    fd = os.open(SWAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    identity = swap_identity(SWAP_FILE)
+    identity['size'] = size
+    state['new'] = identity
+    jwrite(SWAP_STATE, state)
+    # Write actual blocks: sparse files and generic fallocate are not portable
+    # swap files. Keep the previous inactive file until replacement is working.
+    run('dd', 'if=/dev/zero', f'of={SWAP_FILE}', 'bs=1M', f'count={size // MIB}',
+        'status=none', 'conv=fsync', capture=True, timeout=1800)
+    swap_identity(SWAP_FILE, identity)
+    run('mkswap', '-L', 'sb-v52-swap', '--', SWAP_FILE, capture=True)
+    swap_on(SWAP_FILE)
+
+
+def swap_manage(args):
+    system_preflight()
+    action = args.swap_action
+    if action is None:
+        swap_status()
+        log('Swap 管理：1) 查看  2) 增加  3) 调整大小  4) 删除  5) 恢复中断操作  0) 退出')
+        choice = prompt('选择操作', '0')
+        action = {'0': 'exit', '1': 'status', '2': 'add', '3': 'resize',
+                  '4': 'remove', '5': 'recover'}.get(choice)
+        if action is None:
+            raise ValueError('请选择 0—5')
+    if action == 'exit':
+        return
+    if action == 'status':
+        swap_status()
+        return
+    for command in ('dd', 'mkswap', 'swapon', 'swapoff', 'findmnt', 'systemctl'):
+        if not shutil.which(command):
+            raise ValueError('缺少命令 ' + command + '；请先安装 util-linux/coreutils，不自动安装依赖')
+    swap_guard()
+    state = swap_state()
+    if action == 'recover':
+        if args.yes or yes('恢复/清理本脚本未完成的 Swap 操作', False):
+            swap_recover()
+        return
+    if state and (state['phase'] != 'ready' or state.get('retired')):
+        raise ValueError('Swap 存在未完成操作，请先执行 swap recover')
+    if action == 'add' and (state or SWAP_FILE.exists() or SWAP_FILE.is_symlink()
+                            or SWAP_OLD.exists() or SWAP_OLD.is_symlink()):
+        raise ValueError('已存在脚本 Swap 或未知同名文件；请用 resize，未覆盖现有文件')
+    if action == 'add' and SWAP_MARKER in FSTAB.read_text():
+        raise ValueError('fstab 有脚本 Swap 条目但归属状态缺失，请先人工检查')
+    if action != 'add':
+        if state is None:
+            raise ValueError('没有本脚本管理的 Swap；不修改系统或其他工具创建的 Swap')
+        swap_identity(SWAP_FILE, state['new'])
+        if SWAP_OLD.exists() or SWAP_OLD.is_symlink():
+            raise ValueError('发现未知旧 Swap 文件，请先人工检查')
+    swap_fstab_text(action != 'remove')
+    size = None
+    if action in ('add', 'resize'):
+        size = swap_size(args.size or prompt('Swap 大小（例如 512M、1G）', '1G'))
+        if action == 'resize' and state['new']['size'] == size:
+            log('Swap 大小未改变；保留现状')
+            return
+        filesystem = run('findmnt', '-n', '-o', 'FSTYPE', '--target', SWAP_DIR.parent,
+                         capture=True).stdout.strip()
+        if filesystem not in ('ext4', 'xfs'):
+            raise ValueError('Swap 文件目前仅支持 ext4/XFS；不自动配置 Btrfs、网络盘或加密文件系统')
+        free = shutil.disk_usage(SWAP_DIR.parent).free
+        if free < size + 512 * MIB:
+            raise ValueError('磁盘空间不足：新 Swap 文件之外至少保留 512MiB，未修改现有 Swap')
+    if action != 'add':
+        swap_memory_check(SWAP_FILE)
+    log(f'将执行 Swap {action}' + (f'，大小 {size // MIB}MiB' if size else '')
+        + '；其他 Swap、swappiness 和节点服务保持原样')
+    if not args.yes and not yes('确认执行', False):
+        log('已取消 Swap 操作')
+        return
+    SWAP_DIR.mkdir(mode=0o700, exist_ok=True)
+    journal = dict(format=1, owner='sb-v52-swap', phase={'add': 'creating', 'resize': 'resizing',
+                   'remove': 'removing'}[action], old=state['new'] if state else None,
+                   new=None, was_active=str(SWAP_FILE) in active_swaps())
+    jwrite(SWAP_STATE, journal)
+    try:
+        if action != 'add':
+            swap_off(SWAP_FILE)
+        if action == 'remove':
+            swap_fstab(False)
+            swap_remove_file(SWAP_FILE, journal['old'])
+            SWAP_STATE.unlink()
+            log('已删除本脚本创建的 Swap；原有系统 Swap 保留')
+            return
+        if action == 'resize':
+            os.replace(SWAP_FILE, SWAP_OLD)
+        swap_allocate(size, journal)
+        swap_fstab(True)
+        ready = dict(journal, phase='ready', old=None)
+        if action == 'resize':
+            ready['retired'] = journal['old']
+        jwrite(SWAP_STATE, ready)
+        swap_recover()
+        log('Swap 已在线生效并设置开机启用；无需重启')
+    except BaseException as exc:
+        try:
+            swap_recover()
+        except BaseException as recovery:
+            raise RuntimeError('Swap 操作失败：' + failure_summary(exc) + '\n恢复未完成：'
+                               + failure_summary(recovery) + '\n文件已保留，请运行 swap recover') from recovery
+        raise
 
 
 def prompt(label, default='', secret=False):
@@ -1194,6 +1548,7 @@ def install(args):
             health(s)
         log('安装成功。节点在 /etc/sing-box/node_info.txt；管理命令 sb-v52 --help')
         log('备份包含密钥，请妥善保管。安全补丁和 Caddy 更新仍需自行维护')
+        log('可选 Swap 管理：sb-v52 swap（默认不创建 Swap）')
     except BaseException as exc:
         rollback_after_failure(backup, exc)
         raise
@@ -1325,22 +1680,29 @@ def uninstall(args):
             'sb-v52-cert-sync.timer', check=False)
         log(f'卸载完成。备份保留在 {backup}，内含私钥，请妥善保管')
         log('需要恢复时，使用下载的 install.sh rollback --backup ' + str(backup))
+        log('独立管理的 Swap 保留；需要删除时可运行下载的安装脚本 swap remove')
     except BaseException as exc:
         rollback_after_failure(backup, exc)
         raise
 
 
 def main():
-    parser = argparse.ArgumentParser(description='v5.3.2 Caddy + Reality + HY2 deployment manager')
+    parser = argparse.ArgumentParser(description='v5.4.0-preview Caddy + Reality + HY2 deployment manager')
     parser.add_argument('action', nargs='?', default='install',
-        choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall'])
+        choices=['install', 'upgrade', 'rollback', 'health', 'sync-cert', 'links', 'uninstall', 'swap'])
+    parser.add_argument('swap_action', nargs='?', choices=['status', 'add', 'resize', 'remove', 'recover'])
+    parser.add_argument('--size', help='Swap 大小，例如 512M、1G、2GiB')
     parser.add_argument('--version')
     parser.add_argument('--backup')
     parser.add_argument('--adopt-caddy', action='store_true')
     parser.add_argument('--expected-ip', action='append', type=str, metavar='IP',
                         help='预期的域名公网 IP，可重复；用于 NAT、多 IP 等特殊网络')
-    parser.add_argument('--yes', action='store_true', help='卸载时跳过交互确认')
+    parser.add_argument('--yes', action='store_true', help='卸载或 Swap 变更时跳过交互确认')
     args = parser.parse_args()
+    if args.action != 'swap' and (args.swap_action or args.size):
+        parser.error('Swap 子命令和 --size 只能与 swap 一起使用')
+    if args.action == 'swap' and args.size and args.swap_action not in ('add', 'resize'):
+        parser.error('--size 只能用于 swap add 或 swap resize')
     if os.geteuid() != 0:
         parser.error('需要 root 权限')
     os.umask(0o077)
@@ -1349,7 +1711,9 @@ def main():
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('另一个安装/同步/管理操作正在运行，请稍后重试')
-        if args.action == 'install':
+        if args.action == 'swap':
+            swap_manage(args)
+        elif args.action == 'install':
             install(args)
         elif args.action == 'upgrade':
             upgrade(args)

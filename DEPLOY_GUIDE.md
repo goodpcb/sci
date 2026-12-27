@@ -1,5 +1,7 @@
 # GitHub 仓库与 Cloudflare Worker 部署说明
 
+当前 `feat/optional-swap` 为 v5.4.0-preview 验证分支，先在 GCP 验证后再决定合入 main。下面原有 main 发布说明不代表预览版已发布到默认下载入口。Swap 试用命令见 README；`bash install-swap.sh swap` 不会执行节点安装、APT 安装或重启服务。
+
 本仓库通过 `sci.zdxq.xyz` 从 GitHub raw 分发脚本。仓库为 `goodpcb/sci`，分支为 `main`。
 
 v5.3 提供 Reality + HY2、仅 Reality、仅 HY2 三种部署选择。包含 Reality 时可选系统 BBR，默认关闭。Caddy 网站提供 API 风格首页及 `/healthz` JSON 接口。升级安装脚本时同步更新独立卸载脚本，使 BBR 恢复和备份处理保持一致。
@@ -20,6 +22,7 @@ DEPLOY_GUIDE.md
 worker.js
 tests/test_deployment.py
 tests/test_worker.mjs
+tests/test_swap.py
 ```
 
 包中不包含 `.git`、服务器配置、节点凭证或私钥。覆盖的是项目源码与说明文档，不需要替换本地仓库的 Git 元数据。

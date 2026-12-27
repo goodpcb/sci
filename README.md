@@ -1,8 +1,40 @@
-# Sing-Box + Caddy v5.3.2 部署套件
+# Sing-Box + Caddy v5.4.0-preview 部署套件
 
 面向个人 VPS 的交互部署脚本。默认选择 **Reality + Hysteria 2**，也可选择仅 Reality 或仅 HY2。包含 Reality 时会询问是否启用系统 BBR，默认关闭。网站提供 API 风格首页及 JSON 健康接口，H2 和 gRPC 放在高级选项。通过 Cloudflare Worker `sci.zdxq.xyz` 分发安装、卸载脚本。
 
-脚本当前版本为 **v5.3.2**，默认固定 Sing-Box `1.14.3`。实际协议连接和传输效果需要使用客户端验证。
+本分支为 **v5.4.0-preview**，新增独立可选 Swap 管理，等待 GCP 实机验证。默认分发 `main` 暂时保留 v5.3.2；已有固定标签保持不变。默认 Sing-Box 仍为 `1.14.3`。
+
+## 可选 Swap 管理（GCP 验证分支）
+
+Swap 用于缓解内存压力，默认不创建，不直接提高代理速度。可在已有旧版节点或未安装节点的 VPS 上单独运行，不要求重新部署或重启节点服务。所有操作需要 root；支持前述 Debian/Ubuntu 版本、systemd，文件系统限定为 ext4/XFS。Btrfs、网络文件系统和文件级加密 Swap 暂不自动配置。
+
+先下载本分支脚本并查看状态：
+
+```bash
+curl -fL https://raw.githubusercontent.com/goodpcb/sci/feat/optional-swap/install.sh -o install-swap.sh && sudo bash install-swap.sh swap status
+```
+
+运行 `sudo bash install-swap.sh swap` 打开菜单。支持以下独立命令，创建、调整、删除及恢复默认都会询问确认：
+
+```bash
+sudo bash install-swap.sh swap status
+sudo bash install-swap.sh swap add --size 1G
+sudo bash install-swap.sh swap resize --size 2G
+sudo bash install-swap.sh swap remove
+sudo bash install-swap.sh swap recover
+```
+
+大小使用整数 `M` / `G`（也支持 MiB/GiB），范围 128M—64G。`--yes` 可显式跳过变更确认。通过本分支完成节点安装后也可以使用 `sudo sb-v52 swap`；旧部署可一直使用下载的脚本管理 Swap，不必更新原管理程序。
+
+- 状态展示物理内存、可用内存、全部活动 Swap 的大小/使用量/优先级及本脚本操作状态。
+- 只管理 `/var/lib/sb-v52-swap/swapfile`，元数据在同目录 `state.json`；其他 Swap、节点配置和 `vm.swappiness` 保持原样。只读状态不创建管理目录。
+- 创建使用实际写入的文件块、0600 文件权限及 0700 管理目录，通过 `swapon` 在线启用，并添加带专属标记的 `/etc/fstab` 条目。只调用 systemd daemon-reload，不重启服务或主机。
+- 创建和调整需在新文件之外保留至少 512MiB 磁盘余量。调整或删除活动 Swap 前，可用内存至少需覆盖该 Swap 已用量加 128MiB 余量；会在 swapoff 前再次检查。这是保守的即时预检，不能保证并发负载不再增长；swapoff 返回失败时不强删文件。
+- 调整时暂存原文件于 `swapfile.previous`，新 Swap 成功启用后再清理。大小相同不会重新创建。其他程序替换文件、文件权限/归属异常、符号链接/硬链接或 fstab 条目被改动时拒绝操作。
+- 中断状态写入独立日志元数据；`swap recover` 恢复原文件和运行状态，或撤销未完成创建。不能确认文件归属时保留现场并提示人工检查。fstab 只增删本脚本的标记条目，不覆盖其他条目；变更时检测并发修改。
+- 节点卸载和节点回滚均保留独立 Swap。需要删除时仍可使用下载的脚本执行 `swap remove`；不要求先卸载节点。
+
+本分支通过 98 项 Python 回归检查（含 36 项 Swap 检查）、7 项 Worker 检查，以及安装/卸载 Shell 语法和内嵌代码一致性检查。Swap 检查采用隔离的命令/内核状态模拟和文件事务测试，Windows 上未实际启用内核 Swap。GCP 仍需验证：创建→确认在线生效及文件权限→增大/缩小→低内存拒绝→删除并保留原有 Swap；开机自动启用在计划重启时验证，正常操作不要求重启。
 
 ## 下载版本选择
 
